@@ -20,6 +20,9 @@ use fancy_regex::Regex;
 use prost::Message;
 use std::sync::LazyLock;
 
+// Gossiped mempool messages carry their data twice and are dropped above
+// `MAX_MEMPOOL_GOSSIP_BYTES` (src/network/gossip.rs). Raising a limit here past
+// half of that cap means raising the cap too.
 const MAX_DATA_BYTES: usize = 2048;
 const MAX_DATA_BYTES_FOR_10K_CAST: usize = 16_384;
 const MAX_DATA_BYTES_FOR_LINK_COMPACT: usize = 65536;
