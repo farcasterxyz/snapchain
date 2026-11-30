@@ -90,6 +90,7 @@ aws-sdk-s3 = { version = "1.71.0", default-features = false, features = ["behavi
 hyper = "1.5.1"
 hyper-util = { version = "0.1", features = ["full"] }
 http-body-util = "0.1"
+tower = { version = "0.5", default-features = false }
 serde_qs = "0.13.0"
 base64 = "0.22.1"
 toml = "0.8.19"
