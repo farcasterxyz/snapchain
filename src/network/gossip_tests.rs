@@ -5,8 +5,10 @@ use crate::core::types::{Height, SnapchainValidatorContext};
 use crate::core::util::shard_chunk_hash;
 use crate::mempool::mempool::{MempoolRequest, MempoolSource};
 use crate::network::gossip::{
-    gossip_message_id, mempool_verdict, route_gossip_message, submit_gossiped_mempool_message,
-    Config, GossipEvent, GossipRoute, SnapchainGossip, CONTACT_INFO, MEMPOOL_TOPIC,
+    gossip_message_id, mempool_verdict, route_gossip_message, screen_gossip_message,
+    submit_gossiped_mempool_message, Config, GossipEvent, GossipRoute, GossipTopicKind,
+    SnapchainGossip, CONSENSUS_TOPIC, CONTACT_INFO, MAX_MEMPOOL_GOSSIP_BYTES,
+    MAX_SMALL_GOSSIP_BYTES, MEMPOOL_TOPIC,
 };
 use crate::proto::{
     full_proposal, FarcasterNetwork, FullProposal, Message, MessageData, ShardChunk, ShardHeader,
@@ -1220,34 +1222,193 @@ fn non_mempool_message() -> SystemMessage {
 
 #[test]
 fn test_gossip_routes_by_topic_and_content() {
+    use GossipTopicKind::{Consensus, ContactInfo, DecidedValues, Mempool};
     let cast = messages_factory::casts::create_cast_add(789, "routed", None, None);
 
     assert!(matches!(
-        route_gossip_message(true, Some(mempool_add(cast.clone()))),
+        route_gossip_message(Mempool, Some(mempool_add(cast.clone()))),
         GossipRoute::AwaitMempool(MempoolMessage::UserMessage(m), MempoolSource::Gossip) if m.hash == cast.hash
     ));
     assert!(matches!(
-        route_gossip_message(false, Some(non_mempool_message())),
+        route_gossip_message(Consensus, Some(non_mempool_message())),
         GossipRoute::Deliver(SystemMessage::MalachiteNetwork(..))
     ));
     // Mempool content off the mempool topic, or other content on it, is never delivered.
     assert!(matches!(
-        route_gossip_message(false, Some(mempool_add(cast))),
+        route_gossip_message(Consensus, Some(mempool_add(cast))),
         GossipRoute::Verdict(MessageAcceptance::Reject)
     ));
     assert!(matches!(
-        route_gossip_message(true, Some(non_mempool_message())),
+        route_gossip_message(Mempool, Some(non_mempool_message())),
         GossipRoute::Verdict(MessageAcceptance::Reject)
     ));
-    // Undecodable content: dropped on the mempool topic, relayed as before elsewhere.
+    // Nothing to deliver: dropped on the mempool topic, relayed for handled contact info,
+    // and rejected on the other topics, where it means the message failed a check.
     assert!(matches!(
-        route_gossip_message(true, None),
+        route_gossip_message(Mempool, None),
         GossipRoute::Verdict(MessageAcceptance::Ignore)
     ));
     assert!(matches!(
-        route_gossip_message(false, None),
+        route_gossip_message(ContactInfo, None),
         GossipRoute::Verdict(MessageAcceptance::Accept)
     ));
+    for topic in [Consensus, DecidedValues] {
+        assert!(matches!(
+            route_gossip_message(topic, None),
+            GossipRoute::Verdict(MessageAcceptance::Reject)
+        ));
+    }
+}
+
+fn gossip_message_on(
+    topic: &str,
+    author: Option<libp2p::PeerId>,
+    len: usize,
+) -> libp2p::gossipsub::Message {
+    libp2p::gossipsub::Message {
+        source: author,
+        data: vec![0; len],
+        sequence_number: Some(1),
+        topic: libp2p::gossipsub::IdentTopic::new(topic).hash(),
+    }
+}
+
+#[test]
+fn test_gossip_is_screened_by_topic_before_decoding() {
+    use crate::network::gossip::MAX_GOSSIP_MESSAGE_SIZE as TRANSPORT_MAX;
+    use MessageAcceptance::{Ignore, Reject};
+    let validator = libp2p::PeerId::random();
+    let outsider = libp2p::PeerId::random();
+    let validators = std::collections::HashSet::from([validator]);
+    let screen = |topic: &str, author, len, publishers| {
+        screen_gossip_message(&gossip_message_on(topic, author, len), publishers)
+    };
+
+    // Size caps, checked whoever the author is.
+    assert!(screen(
+        MEMPOOL_TOPIC,
+        Some(outsider),
+        MAX_MEMPOOL_GOSSIP_BYTES,
+        None
+    )
+    .is_ok());
+    assert!(matches!(
+        screen(
+            MEMPOOL_TOPIC,
+            Some(outsider),
+            MAX_MEMPOOL_GOSSIP_BYTES + 1,
+            None
+        ),
+        Err((Reject, "too_large"))
+    ));
+    assert!(screen(CONTACT_INFO, Some(outsider), MAX_SMALL_GOSSIP_BYTES, None).is_ok());
+    assert!(matches!(
+        screen(
+            CONTACT_INFO,
+            Some(outsider),
+            MAX_SMALL_GOSSIP_BYTES + 1,
+            None
+        ),
+        Err((Reject, "too_large"))
+    ));
+    assert!(matches!(
+        screen(
+            "read-node-peers",
+            Some(outsider),
+            MAX_SMALL_GOSSIP_BYTES + 1,
+            None
+        ),
+        Err((Reject, "too_large"))
+    ));
+    assert!(screen(
+        CONSENSUS_TOPIC,
+        Some(validator),
+        TRANSPORT_MAX,
+        Some(&validators)
+    )
+    .is_ok());
+
+    // Validator-only topics, once publishers are configured.
+    for topic in [CONSENSUS_TOPIC, "decided-values"] {
+        assert!(screen(topic, Some(validator), 100, Some(&validators)).is_ok());
+        assert!(matches!(
+            screen(topic, Some(outsider), 100, Some(&validators)),
+            Err((Ignore, "not_validator"))
+        ));
+        assert!(matches!(
+            screen(topic, None, 100, Some(&validators)),
+            Err((Ignore, "not_validator"))
+        ));
+        assert!(screen(topic, Some(outsider), 100, None).is_ok());
+    }
+    // Open topics accept any author.
+    for topic in [MEMPOOL_TOPIC, CONTACT_INFO, "read-node-peers"] {
+        assert!(screen(topic, Some(outsider), 100, Some(&validators)).is_ok());
+    }
+    assert!(matches!(
+        screen("not-a-topic", Some(validator), 100, None),
+        Err((Reject, "unknown_topic"))
+    ));
+}
+
+#[test]
+fn test_each_topic_carries_only_its_own_content() {
+    use crate::proto::{gossip_message::GossipMessage as Content, *};
+    use GossipTopicKind::*;
+    let message = |content| GossipMessage {
+        gossip_message: Some(content),
+    };
+    let contents = [
+        (
+            "consensus",
+            message(Content::Consensus(ConsensusMessage::default())),
+        ),
+        (
+            "full_proposal",
+            message(Content::FullProposal(FullProposal::default())),
+        ),
+        (
+            "mempool",
+            message(Content::MempoolMessage(Default::default())),
+        ),
+        ("status", message(Content::Status(StatusMessage::default()))),
+        (
+            "read_node",
+            message(Content::ReadNodeMessage(ReadNodeMessage::default())),
+        ),
+        (
+            "contact_info",
+            message(Content::ContactInfoMessage(
+                crate::proto::ContactInfo::default(),
+            )),
+        ),
+    ];
+    let allowed = |topic| match topic {
+        Consensus => vec!["consensus", "full_proposal", "status"],
+        Mempool => vec!["mempool"],
+        DecidedValues => vec!["read_node"],
+        ReadNodePeerStatuses => vec!["status"],
+        ContactInfo => vec!["contact_info"],
+    };
+    for topic in [
+        Consensus,
+        Mempool,
+        DecidedValues,
+        ReadNodePeerStatuses,
+        ContactInfo,
+    ] {
+        for (name, content) in &contents {
+            assert_eq!(
+                topic.carries(content),
+                allowed(topic).contains(name),
+                "{topic:?} carrying {name}"
+            );
+        }
+        assert!(
+            !topic.carries(&GossipMessage::default()),
+            "{topic:?} carrying nothing"
+        );
+    }
 }
 
 #[test]
@@ -1460,4 +1621,245 @@ fn only_read_node_status_without_subscribers_is_an_expected_publish_failure() {
         "read-node-peers",
         &PublishError::AllQueuesFull(1)
     ));
+}
+
+/// Three nodes in a line, `a - b - c`: `a` and `c` only bootstrap to `b`, so anything `c`
+/// receives was relayed by `b`. `b` and `c` answer every mempool message as accepted.
+struct Line {
+    a_keypair: Keypair,
+    a_tx: mpsc::Sender<GossipEvent<SnapchainValidatorContext>>,
+    b_peer: libp2p::PeerId,
+    b_system_rx: Option<mpsc::Receiver<SystemMessage>>,
+    c_metrics: crate::network::mesh::metrics::GossipMetrics,
+    c_system_rx: mpsc::Receiver<SystemMessage>,
+}
+
+async fn start_line(port_offset: u32, configure_b: impl FnOnce(&mut SnapchainGossip)) -> Line {
+    let addr = |offset: u32| {
+        let port = BASE_PORT_FOR_TEST + port_offset + offset;
+        format!("/ip4/{HOST_FOR_TEST}/udp/{port}/quic-v1")
+    };
+    let (a_addr, b_addr, c_addr) = (addr(0), addr(1), addr(2));
+    let config = |address: &String, bootstrap: &String| {
+        Config::new(address.clone(), bootstrap.clone())
+            .with_contact_info_interval(Duration::from_millis(100))
+            .with_bootstrap_reconnect_interval(Duration::from_millis(200))
+    };
+    let keypairs = [
+        Keypair::generate(),
+        Keypair::generate(),
+        Keypair::generate(),
+    ];
+    let peer_id =
+        |keypair: &Keypair| libp2p::identity::PublicKey::from(keypair.public()).to_peer_id();
+
+    let (a_system_tx, a_system_rx) = mpsc::channel::<SystemMessage>(100);
+    let (b_system_tx, b_system_rx) = mpsc::channel::<SystemMessage>(100);
+    let (c_system_tx, c_system_rx) = mpsc::channel::<SystemMessage>(100);
+    let mut nodes = vec![];
+    for (keypair, address, bootstrap, system_tx) in [
+        (&keypairs[0], &a_addr, &b_addr, a_system_tx),
+        (&keypairs[1], &b_addr, &"".to_string(), b_system_tx),
+        (&keypairs[2], &c_addr, &b_addr, c_system_tx),
+    ] {
+        nodes.push(
+            SnapchainGossip::create(
+                keypair.clone(),
+                &config(address, bootstrap),
+                Some(system_tx),
+                false,
+                FarcasterNetwork::Devnet,
+                statsd_client(),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    configure_b(&mut nodes[1]);
+    let a_tx = nodes[0].tx.clone();
+    let c_metrics = nodes[2].metrics();
+    for mut node in nodes {
+        tokio::spawn(async move { node.start().await });
+    }
+    spawn_mempool_verdicts(a_system_rx, vec![]);
+    Line {
+        a_keypair: keypairs[0].clone(),
+        a_tx,
+        b_peer: peer_id(&keypairs[1]),
+        b_system_rx: Some(b_system_rx),
+        c_metrics,
+        c_system_rx,
+    }
+}
+
+impl Line {
+    /// Consensus-topic messages `c` has received from `b`, as of the last metrics refresh.
+    fn consensus_relayed_to_c(&self) -> u64 {
+        self.c_metrics
+            .rates_for(&self.b_peer, &[crate::network::gossip::CONSENSUS_TOPIC])
+            .first()
+            .map_or(0, |(_, rate)| rate.total_msgs)
+    }
+
+    /// Publishes full proposals from `a` every 200ms until `c` has received a consensus
+    /// message relayed by `b` or `deadline` passes. Returns whether one arrived.
+    async fn full_proposals_reach_c(
+        &self,
+        proposal: FullProposal,
+        since: u64,
+        deadline: Duration,
+    ) -> bool {
+        let a_tx = self.a_tx.clone();
+        let publisher = tokio::spawn(async move {
+            while a_tx
+                .send(GossipEvent::BroadcastFullProposal(proposal.clone()))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let end = tokio::time::Instant::now() + deadline;
+        let mut reached = false;
+        while tokio::time::Instant::now() < end {
+            if self.consensus_relayed_to_c() > since {
+                reached = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        publisher.abort();
+        reached
+    }
+}
+
+/// `b` doesn't relay a consensus-topic message it couldn't use, such as a malformed full
+/// proposal. Before, anything on a non-mempool topic was relayed once it decoded.
+#[tokio::test]
+#[serial]
+async fn test_invalid_consensus_gossip_is_not_relayed() {
+    let mut line = start_line(70, |_| {}).await;
+    let b_system_rx = line.b_system_rx.take().unwrap();
+    tokio::spawn(async move {
+        let mut b_system_rx = b_system_rx;
+        while b_system_rx.recv().await.is_some() {}
+    });
+
+    let valid = full_proposal_from(&line.a_keypair);
+    assert!(
+        line.full_proposals_reach_c(valid.clone(), 0, Duration::from_secs(15))
+            .await,
+        "b did not relay a valid full proposal"
+    );
+    // Let the last valid proposal's relay land in the counters before taking the baseline.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let baseline = line.consensus_relayed_to_c();
+
+    let malformed = FullProposal {
+        height: None,
+        ..valid
+    };
+    assert!(
+        !line
+            .full_proposals_reach_c(malformed, baseline, Duration::from_secs(4))
+            .await,
+        "b relayed a malformed full proposal"
+    );
+}
+
+/// `b` drops a mempool-topic message far larger than any valid user message before decoding
+/// it, so it never reaches the mempool or `c`.
+#[tokio::test]
+#[serial]
+async fn test_oversized_mempool_gossip_is_not_relayed() {
+    let mut line = start_line(80, |_| {}).await;
+    spawn_mempool_verdicts(line.b_system_rx.take().unwrap(), vec![]);
+
+    let normal = messages_factory::casts::create_cast_add(789, "normal", None, None);
+    assert!(
+        publish_until_received(
+            line.a_tx.clone(),
+            &mut line.c_system_rx,
+            normal,
+            Duration::from_secs(15)
+        )
+        .await,
+        "c did not receive a normal mempool message"
+    );
+
+    let oversized =
+        messages_factory::casts::create_cast_add(789, &"x".repeat(300 * 1024), None, None);
+    assert!(
+        oversized.encode_to_vec().len() > 256 * 1024,
+        "test message is not oversized"
+    );
+    assert!(
+        !publish_until_received(
+            line.a_tx.clone(),
+            &mut line.c_system_rx,
+            oversized,
+            Duration::from_secs(5)
+        )
+        .await,
+        "c received an oversized mempool message"
+    );
+}
+
+/// With consensus publishers configured, `b` neither delivers nor relays a consensus message
+/// from a peer outside the set, even one validly signed by its author. Mempool gossip, which
+/// anyone may publish, still flows.
+#[tokio::test]
+#[serial]
+async fn test_consensus_gossip_from_non_validators_is_dropped() {
+    let validator = libp2p::PeerId::random();
+    let mut line = start_line(90, |b| {
+        b.set_consensus_publishers(std::collections::HashSet::from([validator]))
+    })
+    .await;
+    let mut b_system_rx = line.b_system_rx.take().unwrap();
+
+    let cast = messages_factory::casts::create_cast_add(789, "open topic", None, None);
+    let (b_mempool_tx, b_mempool_rx) = mpsc::channel(100);
+    spawn_mempool_verdicts(b_mempool_rx, vec![]);
+    let consensus_delivered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = consensus_delivered.clone();
+    tokio::spawn(async move {
+        while let Some(message) = b_system_rx.recv().await {
+            match message {
+                SystemMessage::Mempool(_) => {
+                    let _ = b_mempool_tx.send(message).await;
+                }
+                SystemMessage::MalachiteNetwork(
+                    _,
+                    MalachiteNetworkEvent::Message(Channel::ProposalParts, ..),
+                ) => {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
+        }
+    });
+    assert!(
+        publish_until_received(
+            line.a_tx.clone(),
+            &mut line.c_system_rx,
+            cast,
+            Duration::from_secs(15)
+        )
+        .await,
+        "c did not receive mempool gossip relayed by b"
+    );
+
+    let own = full_proposal_from(&line.a_keypair);
+    assert!(
+        !line
+            .full_proposals_reach_c(own, 0, Duration::from_secs(4))
+            .await,
+        "b relayed a full proposal from a peer outside the validator set"
+    );
+    assert_eq!(
+        consensus_delivered.load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "b delivered a full proposal from a peer outside the validator set"
+    );
 }

@@ -529,6 +529,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
     .into_keys()
     .collect();
     gossip.set_validator_peers(validator_peers);
+    // Only validators publish on the consensus and decided-values topics. Every configured
+    // set counts, so a validator rotating out keeps publishing until its replacement takes
+    // effect.
+    let consensus_publishers: HashSet<_> =
+        snapchain::network::mesh::view::build_validator_peer_ids(
+            app_config.consensus.all_validator_public_keys().iter(),
+        )
+        .into_keys()
+        .collect();
+    gossip.set_consensus_publishers(consensus_publishers);
     let local_peer_id = gossip.swarm.local_peer_id().clone();
     let read_or_validator = if app_config.read_node {
         "read"

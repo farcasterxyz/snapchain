@@ -142,6 +142,18 @@ impl Config {
             .collect()
     }
 
+    /// Public keys (hex) of every configured validator set, past, current and upcoming,
+    /// across all shards. A validator removed by a later set still validates until that
+    /// set takes effect, so it stays in this list.
+    pub fn all_validator_public_keys(&self) -> Vec<String> {
+        let entries = self.get_validator_set_config(self.shard_ids.first().copied().unwrap_or(0));
+        let keys: std::collections::BTreeSet<String> = entries
+            .into_iter()
+            .flat_map(|s| s.validator_public_keys)
+            .collect();
+        keys.into_iter().collect()
+    }
+
     pub fn to_stored_validator_sets(&self, shard_id: u32) -> StoredValidatorSets {
         let validator_set_config = self.get_validator_set_config(shard_id);
         let validator_sets = validator_set_config
@@ -227,5 +239,22 @@ mod tests {
             !keys.contains("C"),
             "a validator removed in the latest set must be excluded"
         );
+    }
+    #[test]
+    fn all_validator_keys_include_every_configured_set() {
+        let config = Config::default().with(
+            vec![0, 1],
+            vec![
+                vset(0, vec![0, 1], &["A", "B", "C"]),
+                vset(100, vec![0], &["A", "B", "D"]),
+                vset(200, vec![1], &["B", "E"]),
+            ],
+        );
+        let keys: HashSet<String> = config.all_validator_public_keys().into_iter().collect();
+        let expected: HashSet<String> = ["A", "B", "C", "D", "E"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(keys, expected);
     }
 }
