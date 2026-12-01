@@ -44,6 +44,7 @@ jobs:
           BRANCH_RAW: ${{ github.head_ref || github.ref_name }}
           IS_MAIN: ${{ github.event_name == 'push' && github.ref_name == 'main' }}
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+          IS_UPSTREAM: ${{ github.repository == 'farcasterxyz/snapchain' }}
           SHA: ${{ github.sha }}
         run: |
           repo="ghcr.io/farcasterxyz/snapchain/cache"
@@ -59,8 +60,9 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           # Fork PRs get a read-only GITHUB_TOKEN, so pushing cache layers to GHCR
-          # fails the build. Leave `to` unset so they only read the cache.
-          if [[ "$IS_FORK_PR" == "true" ]]; then
+          # fails the build. Copies of this repository must not publish layers to
+          # the public cache. Leave `to` unset so both only read the cache.
+          if [[ "$IS_FORK_PR" == "true" || "$IS_UPSTREAM" != "true" ]]; then
             exit 0
           fi
 
