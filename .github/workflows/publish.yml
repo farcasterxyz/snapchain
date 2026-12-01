@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   build:
+    if: github.repository == 'farcasterxyz/snapchain'
     timeout-minutes: 30
     strategy:
       matrix:
@@ -84,6 +85,7 @@ jobs:
           path: /tmp/digests/${{ matrix.arch }}
 
   create-manifest:
+    if: github.repository == 'farcasterxyz/snapchain'
     timeout-minutes: 10
     runs-on: ubuntu-26.04
     needs: build

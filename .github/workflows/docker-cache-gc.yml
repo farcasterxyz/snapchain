@@ -35,6 +35,7 @@ env:
 
 jobs:
   gc:
+    if: github.repository == 'farcasterxyz/snapchain'
     runs-on: ubuntu-26.04
     steps:
       - name: Prune stale cache tags
