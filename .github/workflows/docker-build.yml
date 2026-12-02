@@ -9,6 +9,8 @@ on:
 permissions:
   contents: read
   packages: write
+  # paths-filter lists the PR's files through the API, which needs this in a private repository
+  pull-requests: read
 
 concurrency:
   group: docker-build-${{ github.event.pull_request.number || github.ref }}
