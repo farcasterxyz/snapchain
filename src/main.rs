@@ -346,6 +346,60 @@ fn create_replicator(
 
     Ok(Arc::new(replicator))
 }
+
+/// Peers allowed to publish on the validator-only gossip topics: the validators of each
+/// shard's set at its height in `heights`, and of every later set.
+fn consensus_publishers(
+    config: &snapchain::consensus::consensus::Config,
+    heights: &HashMap<u32, u64>,
+) -> HashSet<libp2p::PeerId> {
+    snapchain::network::mesh::view::build_validator_peer_ids(
+        config
+            .current_and_upcoming_validator_public_keys(heights)
+            .iter(),
+    )
+    .into_keys()
+    .collect()
+}
+
+/// Narrows the validator-only gossip topics to the validator sets that are current or
+/// upcoming at this node's chain heights. A shard whose height can't be read keeps all
+/// of its sets.
+async fn narrow_consensus_publishers(
+    config: &snapchain::consensus::consensus::Config,
+    block_stores: &BlockStores,
+    shard_stores: &HashMap<u32, Stores>,
+    gossip_tx: &mpsc::Sender<GossipEvent<SnapchainValidatorContext>>,
+) {
+    let mut heights = HashMap::new();
+    match block_stores.block_store.max_block_number() {
+        Ok(height) => {
+            heights.insert(0, height);
+        }
+        Err(e) => warn!(error = ?e, "Couldn't read the block shard height"),
+    }
+    for (shard_id, stores) in shard_stores {
+        match stores.shard_store.max_block_number() {
+            Ok(height) => {
+                heights.insert(*shard_id, height);
+            }
+            Err(e) => warn!(shard_id, error = ?e, "Couldn't read the shard height"),
+        }
+    }
+    info!(
+        ?heights,
+        "Limiting validator-only gossip topics to the current and upcoming validator sets"
+    );
+    let publishers = consensus_publishers(config, &heights);
+    if gossip_tx
+        .send(GossipEvent::SetConsensusPublishers(publishers))
+        .await
+        .is_err()
+    {
+        warn!("Gossip stopped before the validator-only topic publishers were narrowed");
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     // Initialize rustls before any HTTPS or gRPC.
@@ -529,16 +583,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     .into_keys()
     .collect();
     gossip.set_validator_peers(validator_peers);
-    // Only validators publish on the consensus and decided-values topics. Every configured
-    // set counts, so a validator rotating out keeps publishing until its replacement takes
-    // effect.
-    let consensus_publishers: HashSet<_> =
-        snapchain::network::mesh::view::build_validator_peer_ids(
-            app_config.consensus.all_validator_public_keys().iter(),
-        )
-        .into_keys()
-        .collect();
-    gossip.set_consensus_publishers(consensus_publishers);
+    // Only validators publish on the consensus and decided-values topics. Chain heights
+    // aren't known until the stores open, so every configured set counts until then.
+    gossip.set_consensus_publishers(consensus_publishers(&app_config.consensus, &HashMap::new()));
     let local_peer_id = gossip.swarm.local_peer_id().clone();
     let read_or_validator = if app_config.read_node {
         "read"
@@ -617,6 +664,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             registry,
             engine_post_commit_tx,
             Some(shared_block_cache.clone()),
+        )
+        .await;
+        narrow_consensus_publishers(
+            &app_config.consensus,
+            &node.block_stores,
+            &node.shard_stores,
+            &gossip_tx,
         )
         .await;
 
@@ -789,6 +843,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             registry,
             engine_post_commit_tx,
             Some(shared_block_cache.clone()),
+        )
+        .await;
+        narrow_consensus_publishers(
+            &app_config.consensus,
+            &node.block_stores,
+            &node.shard_stores,
+            &gossip_tx,
         )
         .await;
 

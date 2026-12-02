@@ -142,15 +142,39 @@ impl Config {
             .collect()
     }
 
-    /// Public keys (hex) of every configured validator set, past, current and upcoming,
-    /// across all shards. A validator removed by a later set still validates until that
-    /// set takes effect, so it stays in this list.
-    pub fn all_validator_public_keys(&self) -> Vec<String> {
+    /// Public keys (hex) of the validators that can still sign for some shard: for each
+    /// shard, the set active at that shard's height in `heights` and every set that takes
+    /// effect later. A shard missing from `heights` keeps all of its sets. A set is chosen
+    /// the same way as [`StoredValidatorSets::get_validator_set`], which falls back to the
+    /// first configured set.
+    pub fn current_and_upcoming_validator_public_keys(
+        &self,
+        heights: &std::collections::HashMap<u32, u64>,
+    ) -> Vec<String> {
         let entries = self.get_validator_set_config(self.shard_ids.first().copied().unwrap_or(0));
-        let keys: std::collections::BTreeSet<String> = entries
-            .into_iter()
-            .flat_map(|s| s.validator_public_keys)
+        let shards: std::collections::BTreeSet<u32> = entries
+            .iter()
+            .flat_map(|s| s.shard_ids.iter().copied())
             .collect();
+        let mut keys = std::collections::BTreeSet::new();
+        for shard in shards {
+            let height = heights.get(&shard).copied().unwrap_or(0);
+            let mut current = &entries[0];
+            for entry in &entries {
+                if entry.shard_ids.contains(&shard)
+                    && entry.effective_at <= height
+                    && entry.effective_at > current.effective_at
+                {
+                    current = entry;
+                }
+            }
+            keys.extend(current.validator_public_keys.iter().cloned());
+            for entry in &entries {
+                if entry.shard_ids.contains(&shard) && entry.effective_at > current.effective_at {
+                    keys.extend(entry.validator_public_keys.iter().cloned());
+                }
+            }
+        }
         keys.into_iter().collect()
     }
 
@@ -240,21 +264,70 @@ mod tests {
             "a validator removed in the latest set must be excluded"
         );
     }
+    fn keys(config: &Config, heights: &[(u32, u64)]) -> HashSet<String> {
+        config
+            .current_and_upcoming_validator_public_keys(&heights.iter().copied().collect())
+            .into_iter()
+            .collect()
+    }
+
+    fn set_of(keys: &[&str]) -> HashSet<String> {
+        keys.iter().map(|s| s.to_string()).collect()
+    }
+
     #[test]
-    fn all_validator_keys_include_every_configured_set() {
+    fn current_and_upcoming_keys_drop_sets_replaced_before_the_local_height() {
+        let config = Config::default().with(
+            vec![0],
+            vec![
+                vset(0, vec![0], &["A", "B", "C"]),
+                vset(100, vec![0], &["A", "B", "D"]),
+                vset(200, vec![0], &["B", "E"]),
+            ],
+        );
+        assert_eq!(keys(&config, &[(0, 150)]), set_of(&["A", "B", "D", "E"]));
+        assert_eq!(keys(&config, &[(0, 100)]), set_of(&["A", "B", "D", "E"]));
+        assert_eq!(
+            keys(&config, &[(0, 99)]),
+            set_of(&["A", "B", "C", "D", "E"])
+        );
+        assert_eq!(keys(&config, &[(0, 250)]), set_of(&["B", "E"]));
+    }
+
+    #[test]
+    fn current_and_upcoming_keys_use_each_shards_own_height() {
         let config = Config::default().with(
             vec![0, 1],
             vec![
                 vset(0, vec![0, 1], &["A", "B", "C"]),
                 vset(100, vec![0], &["A", "B", "D"]),
-                vset(200, vec![1], &["B", "E"]),
+                vset(100, vec![1], &["A", "B", "F"]),
             ],
         );
-        let keys: HashSet<String> = config.all_validator_public_keys().into_iter().collect();
-        let expected: HashSet<String> = ["A", "B", "C", "D", "E"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(keys, expected);
+        assert_eq!(
+            keys(&config, &[(0, 150), (1, 50)]),
+            set_of(&["A", "B", "C", "D", "F"])
+        );
+        assert_eq!(
+            keys(&config, &[(0, 150), (1, 150)]),
+            set_of(&["A", "B", "D", "F"])
+        );
+    }
+
+    #[test]
+    fn current_and_upcoming_keys_keep_every_set_for_a_shard_without_a_height() {
+        let config = Config::default().with(
+            vec![0, 1],
+            vec![
+                vset(0, vec![0, 1], &["A", "B", "C"]),
+                vset(100, vec![0], &["A", "B", "D"]),
+                vset(100, vec![1], &["A", "B", "F"]),
+            ],
+        );
+        assert_eq!(
+            keys(&config, &[(0, 150)]),
+            set_of(&["A", "B", "C", "D", "F"])
+        );
+        assert_eq!(keys(&config, &[]), set_of(&["A", "B", "C", "D", "F"]));
     }
 }

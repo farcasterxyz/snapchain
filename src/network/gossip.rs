@@ -226,6 +226,9 @@ pub enum GossipEvent<Ctx: SnapchainContext> {
         proto::GetMeshViewRequest,
         oneshot::Sender<Result<proto::MeshView, String>>,
     ),
+    /// Replace the peers allowed to publish on the validator-only topics. See
+    /// [`SnapchainGossip::set_consensus_publishers`].
+    SetConsensusPublishers(HashSet<PeerId>),
 }
 
 pub enum GossipTopic {
@@ -568,10 +571,14 @@ impl SnapchainGossip {
         self.validator_peers = peers;
     }
 
-    /// Restrict the validator-only topics to messages authored by `peers`: every validator
-    /// in any configured validator set, so a validator still counts until its set is
-    /// replaced. Messages from other authors are dropped before they are decoded.
+    /// Restrict the validator-only topics to messages authored by `peers`, the validators
+    /// of the current and upcoming validator sets. Messages from other authors are dropped
+    /// before they are decoded.
     pub fn set_consensus_publishers(&mut self, peers: HashSet<PeerId>) {
+        info!(
+            publishers = peers.len(),
+            "Restricting validator-only gossip topics to known validators"
+        );
         self.consensus_publishers = Some(peers);
     }
 
@@ -1703,6 +1710,10 @@ impl SnapchainGossip {
                     .diagnostics
                     .send_request(&peer, request);
                 self.diagnostics_requests.insert(request_id, channel);
+                None
+            }
+            Some(GossipEvent::SetConsensusPublishers(peers)) => {
+                self.set_consensus_publishers(peers);
                 None
             }
             None => None,
