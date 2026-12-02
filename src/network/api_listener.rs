@@ -38,6 +38,11 @@ pub struct Config {
     pub max_connections: usize,
     /// Most open connections per client IPv4 address or IPv6 /64.
     pub max_connections_per_ip: usize,
+    /// Exempt loopback clients from `max_connections_per_ip`. A reverse proxy on the same
+    /// host connects from loopback on behalf of all of its clients, so it would otherwise
+    /// get one client's share. `max_connections` still applies to them.
+    #[serde(default = "exempt_loopback_by_default")]
+    pub exempt_loopback_from_ip_limit: bool,
     /// Close a connection after this long with no request in flight.
     pub idle_timeout_secs: u64,
     /// Fail a gRPC request whose body hasn't fully arrived this long after it started.
@@ -49,10 +54,15 @@ impl Default for Config {
         Self {
             max_connections: 2048,
             max_connections_per_ip: 128,
+            exempt_loopback_from_ip_limit: exempt_loopback_by_default(),
             idle_timeout_secs: 30,
             request_body_timeout_secs: 30,
         }
     }
+}
+
+fn exempt_loopback_by_default() -> bool {
+    true
 }
 
 /// Fraction of the file descriptor limit one listener may use. The gRPC and HTTP
@@ -169,6 +179,7 @@ struct Tracker {
     epoch: Instant,
     max_connections: usize,
     max_per_client: usize,
+    exempt_loopback: bool,
     idle_timeout: Duration,
     connections: Mutex<Connections>,
     statsd: Option<StatsdClientWrapper>,
@@ -181,11 +192,14 @@ impl Tracker {
 
     fn admit(&self, remote: SocketAddr) -> Result<Arc<ConnState>, Reason> {
         let client = client_key(remote.ip());
+        let per_client_limit = !(self.exempt_loopback && remote.ip().to_canonical().is_loopback());
         let now_us = self.now_us();
         let mut evicted = Vec::new();
         let mut conns = self.connections.lock().unwrap();
         let admitted = 'admit: {
-            if conns.per_client.get(&client).copied().unwrap_or(0) >= self.max_per_client {
+            if per_client_limit
+                && conns.per_client.get(&client).copied().unwrap_or(0) >= self.max_per_client
+            {
                 match conns.least_recently_used_idle(Some(client), now_us) {
                     Some(id) => evicted.extend(conns.remove(id).map(|c| (c, Reason::IpLimit))),
                     None => break 'admit Err(Reason::IpLimit),
@@ -331,6 +345,7 @@ impl ApiListener {
             epoch: Instant::now(),
             max_connections: config.max_connections.max(1),
             max_per_client: config.max_connections_per_ip.max(1),
+            exempt_loopback: config.exempt_loopback_from_ip_limit,
             idle_timeout: config.idle_timeout(),
             connections: Mutex::new(Connections::default()),
             statsd,
@@ -728,6 +743,63 @@ mod tests {
         assert_eq!(config.effective_max_connections(65_535), 2048);
         assert_eq!(config.effective_max_connections(1024), 256);
         assert_eq!(config.effective_max_connections(20), MIN_CONNECTIONS);
+    }
+
+    fn tracker(max_connections: usize, max_per_client: usize) -> Tracker {
+        Tracker {
+            name: "test",
+            epoch: Instant::now(),
+            max_connections,
+            max_per_client,
+            exempt_loopback: true,
+            idle_timeout: Duration::from_secs(30),
+            connections: Mutex::new(Connections::default()),
+            statsd: None,
+        }
+    }
+
+    fn is_closed(conn: &ConnState) -> bool {
+        conn.closed.load(Ordering::Acquire)
+    }
+
+    #[test]
+    fn loopback_clients_are_exempt_from_the_per_ip_limit() {
+        let tracker = tracker(4, 2);
+        for proxy in ["127.0.0.1:40000", "[::1]:40000", "[::ffff:127.0.0.1]:40000"] {
+            let proxy: SocketAddr = proxy.parse().unwrap();
+            let conns: Vec<_> = (0..3).map(|_| tracker.admit(proxy).unwrap()).collect();
+            assert!(
+                conns.iter().all(|conn| !is_closed(conn)),
+                "{proxy} was held to the per-IP limit"
+            );
+            for conn in &conns {
+                tracker.release(conn.id);
+            }
+        }
+    }
+
+    #[test]
+    fn loopback_clients_still_count_toward_the_total_limit() {
+        let tracker = tracker(3, 2);
+        let proxy: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let conns: Vec<_> = (0..3).map(|_| tracker.admit(proxy).unwrap()).collect();
+        tracker.admit(proxy).unwrap();
+        assert!(
+            is_closed(&conns[0]),
+            "the total limit didn't evict the oldest idle connection"
+        );
+        assert!(!is_closed(&conns[1]) && !is_closed(&conns[2]));
+    }
+
+    #[test]
+    fn other_clients_are_held_to_the_per_ip_limit() {
+        let tracker = tracker(4, 2);
+        let client: SocketAddr = "192.0.2.1:40000".parse().unwrap();
+        let conns: Vec<_> = (0..3).map(|_| tracker.admit(client).unwrap()).collect();
+        assert!(
+            is_closed(&conns[0]),
+            "the per-IP limit didn't evict the oldest idle connection"
+        );
     }
 
     #[test]

@@ -11,6 +11,8 @@ fn config(max_connections: usize, max_connections_per_ip: usize, idle_timeout_se
     Config {
         max_connections,
         max_connections_per_ip,
+        // Test clients connect over loopback, which is otherwise exempt from the per-IP limit.
+        exempt_loopback_from_ip_limit: false,
         idle_timeout_secs,
         request_body_timeout_secs: 30,
     }
