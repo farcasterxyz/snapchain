@@ -48,7 +48,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, warn};
 
 const DEFAULT_GOSSIP_HOST: &str = "127.0.0.1";
-const MAX_GOSSIP_MESSAGE_SIZE: usize = 1024 * 1024 * 10; // 10 mb
+pub(crate) const MAX_GOSSIP_MESSAGE_SIZE: usize = 1024 * 1024 * 10; // 10 mb
 
 pub(crate) const CONSENSUS_TOPIC: &str = "consensus";
 pub(crate) const MEMPOOL_TOPIC: &str = "mempool";
@@ -226,6 +226,9 @@ pub enum GossipEvent<Ctx: SnapchainContext> {
         proto::GetMeshViewRequest,
         oneshot::Sender<Result<proto::MeshView, String>>,
     ),
+    /// Replace the peers allowed to publish on the validator-only topics. See
+    /// [`SnapchainGossip::set_consensus_publishers`].
+    SetConsensusPublishers(HashSet<PeerId>),
 }
 
 pub enum GossipTopic {
@@ -332,6 +335,10 @@ pub struct SnapchainGossip {
     /// from the configured validator set (see [`Self::set_validator_peers`]).
     /// **Fail-closed:** an empty set answers no one.
     validator_peers: HashSet<PeerId>,
+    /// Peers allowed to publish on the validator-only topics (consensus, decided values),
+    /// checked against a message's signed author before it is decoded. `None` accepts
+    /// any author. See [`Self::set_consensus_publishers`].
+    consensus_publishers: Option<HashSet<PeerId>>,
 }
 
 /// Bootstrap addresses that need dialing, sorted: those never reached, and
@@ -543,6 +550,7 @@ impl SnapchainGossip {
             observed_addrs: HashMap::new(),
             diagnostics_requests: HashMap::new(),
             validator_peers: HashSet::new(),
+            consensus_publishers: None,
             mempool_verdicts_tx,
             mempool_verdicts_rx,
         })
@@ -561,6 +569,17 @@ impl SnapchainGossip {
     /// until set, the responder is fail-closed and answers no one.
     pub fn set_validator_peers(&mut self, peers: HashSet<PeerId>) {
         self.validator_peers = peers;
+    }
+
+    /// Restrict the validator-only topics to messages authored by `peers`, the validators
+    /// of the current and upcoming validator sets. Messages from other authors are dropped
+    /// before they are decoded.
+    pub fn set_consensus_publishers(&mut self, peers: HashSet<PeerId>) {
+        info!(
+            publishers = peers.len(),
+            "Restricting validator-only gossip topics to known validators"
+        );
+        self.consensus_publishers = Some(peers);
     }
 
     /// Shared handle to the peer blocklist. Tests use this to simulate network
@@ -981,8 +1000,7 @@ impl SnapchainGossip {
                                 message.topic.as_str(),
                                 message.data.len() as u64,
                             );
-                            let is_mempool_topic = message.topic == gossipsub::IdentTopic::new(MEMPOOL_TOPIC).hash();
-                            self.dispatch_gossip_message(message_id, peer_id, is_mempool_topic, message).await;
+                            self.dispatch_gossip_message(message_id, peer_id, message).await;
                         },
                         SwarmEvent::Behaviour(SnapchainBehaviorEvent::Rpc(sync_event)) => {
                             match sync_event {
@@ -1140,23 +1158,79 @@ impl SnapchainGossip {
             .report_message_validation_result(message_id, peer_id, acceptance);
     }
 
+    fn drop_gossip_message(
+        &mut self,
+        message_id: &gossipsub::MessageId,
+        peer_id: &PeerId,
+        message: &gossipsub::Message,
+        acceptance: gossipsub::MessageAcceptance,
+        reason: &str,
+    ) {
+        debug!(
+            peer_id = peer_id.to_string(),
+            topic = message.topic.as_str(),
+            bytes = message.data.len(),
+            reason,
+            "Dropping gossip message"
+        );
+        self.statsd_client.count(
+            "gossip.dropped",
+            1,
+            vec![("topic", message.topic.as_str()), ("reason", reason)],
+        );
+        self.report_validation(message_id, peer_id, acceptance);
+    }
+
     /// Hands a received gossip message to the node and tells gossipsub whether to relay it.
-    /// Mempool messages are relayed only once the local mempool accepts them; everything else
-    /// is relayed straight away.
+    /// Messages that are too large for their topic, or on a validator-only topic from a peer
+    /// that isn't a validator, are dropped before they are decoded. Mempool messages are
+    /// relayed only once the local mempool accepts them; other valid messages are relayed
+    /// straight away, and invalid ones are rejected.
     async fn dispatch_gossip_message(
         &mut self,
         message_id: gossipsub::MessageId,
         peer_id: PeerId,
-        is_mempool_topic: bool,
         message: gossipsub::Message,
     ) {
         let Some(system_tx) = self.system_tx.clone() else {
             self.report_validation(&message_id, &peer_id, gossipsub::MessageAcceptance::Accept);
             return;
         };
-        let system_message =
-            self.map_gossip_bytes_to_system_message(peer_id, message.source, message.data);
-        match route_gossip_message(is_mempool_topic, system_message) {
+        let topic = match screen_gossip_message(&message, self.consensus_publishers.as_ref()) {
+            Ok(topic) => topic,
+            Err((acceptance, reason)) => {
+                self.drop_gossip_message(&message_id, &peer_id, &message, acceptance, reason);
+                return;
+            }
+        };
+        let decoded = match proto::GossipMessage::decode(message.data.as_slice()) {
+            Ok(decoded) if topic.carries(&decoded) => decoded,
+            // Content this version doesn't know, such as a message type added by a newer
+            // release. Not relayed, but not held against the sender either.
+            Ok(decoded) if decoded.gossip_message.is_none() => {
+                let ignore = gossipsub::MessageAcceptance::Ignore;
+                self.drop_gossip_message(
+                    &message_id,
+                    &peer_id,
+                    &message,
+                    ignore,
+                    "unknown_content",
+                );
+                return;
+            }
+            Ok(_) => {
+                let reject = gossipsub::MessageAcceptance::Reject;
+                self.drop_gossip_message(&message_id, &peer_id, &message, reject, "wrong_topic");
+                return;
+            }
+            Err(_) => {
+                let reject = gossipsub::MessageAcceptance::Reject;
+                self.drop_gossip_message(&message_id, &peer_id, &message, reject, "undecodable");
+                return;
+            }
+        };
+        let system_message = self.map_gossip_message(peer_id, message.source, decoded);
+        match route_gossip_message(topic, system_message) {
             GossipRoute::AwaitMempool(mempool_message, source) => {
                 let answer_rx =
                     match submit_gossiped_mempool_message(&system_tx, mempool_message, source) {
@@ -1287,146 +1361,153 @@ impl SnapchainGossip {
         gossip_message: Vec<u8>,
     ) -> Option<SystemMessage> {
         match proto::GossipMessage::decode(gossip_message.as_slice()) {
-            Ok(gossip_message) => match gossip_message.gossip_message {
-                Some(gossip_message::GossipMessage::ContactInfoMessage(contact_info)) => {
-                    self.handle_contact_info(contact_info, peer_id);
-                    None
-                }
-
-                Some(proto::gossip_message::GossipMessage::ReadNodeMessage(read_node_message)) => {
-                    let read_node_message = read_node_message.read_node_message;
-                    match read_node_message {
-                        None => None,
-                        Some(read_node_message) => match read_node_message {
-                            read_node_message::ReadNodeMessage::DecidedValue(decided_value) => {
-                                Some(SystemMessage::DecidedValueForReadNode(decided_value))
-                            }
-                        },
-                    }
-                }
-
-                Some(proto::gossip_message::GossipMessage::FullProposal(full_proposal)) => {
-                    let full_proposal = match WellFormedProposal::try_from(full_proposal) {
-                        Ok(full_proposal) => full_proposal,
-                        Err(err) => {
-                            warn!(
-                                peer_id = peer_id.to_string(),
-                                "Dropping malformed full proposal: {}", err
-                            );
-                            return None;
-                        }
-                    };
-                    let height = full_proposal.height();
-                    debug!(
-                        "Received block with height {} from peer: {}",
-                        height, peer_id
-                    );
-                    // Gossipsub runs in strict mode, so `source` is the signature-checked author.
-                    // A validator's gossip identity is its consensus key, so this checks that the
-                    // named proposer published this proposal.
-                    let proposer = peer_id_from_validator_key(&full_proposal.proposer_address().0);
-                    let Some(author) = source.filter(|author| proposer == Some(*author)) else {
-                        warn!(
-                            peer_id = peer_id.to_string(),
-                            height = height.to_string(),
-                            "Dropping full proposal not published by its proposer"
-                        );
-                        return None;
-                    };
-                    let malachite_peer_id = MalachitePeerId::from_libp2p(&author);
-                    let bytes = Bytes::from(full_proposal.proposal().encode_to_vec());
-                    let event = MalachiteNetworkEvent::Message(
-                        Channel::ProposalParts,
-                        malachite_peer_id,
-                        bytes,
-                    );
-                    let shard = MalachiteEventShard::Shard(height.shard_index);
-                    Some(SystemMessage::MalachiteNetwork(shard, event))
-                }
-                Some(proto::gossip_message::GossipMessage::Consensus(signed_consensus_msg)) => {
-                    let signer = match &signed_consensus_msg.consensus_message {
-                        Some(proto::consensus_message::ConsensusMessage::Proposal(proposal)) => {
-                            &proposal.proposer
-                        }
-                        Some(proto::consensus_message::ConsensusMessage::Vote(vote)) => &vote.voter,
-                        None => {
-                            warn!(
-                                peer_id = peer_id.to_string(),
-                                "Dropping empty consensus message"
-                            );
-                            return None;
-                        }
-                    };
-                    // Gossipsub runs in strict mode, so `source` is the signature-checked author.
-                    // A validator's gossip identity is its consensus key, so this checks that the
-                    // named proposer or voter published this message.
-                    let signer = peer_id_from_validator_key(signer);
-                    let Some(author) = source.filter(|author| signer == Some(*author)) else {
-                        warn!(
-                            peer_id = peer_id.to_string(),
-                            "Dropping consensus message not published by its signer"
-                        );
-                        return None;
-                    };
-                    let malachite_peer_id = MalachitePeerId::from_libp2p(&author);
-                    let bytes = Bytes::from(signed_consensus_msg.encode_to_vec());
-                    let event = MalachiteNetworkEvent::Message(
-                        Channel::Consensus,
-                        malachite_peer_id,
-                        bytes,
-                    );
-                    let shard_result = signed_consensus_msg.shard_id();
-                    if shard_result.is_err() {
-                        warn!("Failed to get shard id from consensus message");
-                        return None;
-                    }
-                    let shard = MalachiteEventShard::Shard(shard_result.unwrap());
-                    Some(SystemMessage::MalachiteNetwork(shard, event))
-                }
-                Some(proto::gossip_message::GossipMessage::Status(status)) => {
-                    let encoded = status.encode_to_vec();
-                    let Some(height) = status.height else {
-                        warn!(
-                            "Received status message without height from peer: {}",
-                            peer_id
-                        );
-                        return None;
-                    };
-                    let shard = MalachiteEventShard::Shard(height.shard_index);
-                    let malachite_peer_id = MalachitePeerId::from_libp2p(&peer_id);
-                    let event = MalachiteNetworkEvent::Message(
-                        Channel::Sync,
-                        malachite_peer_id,
-                        Bytes::from(encoded),
-                    );
-                    Some(SystemMessage::MalachiteNetwork(shard, event))
-                }
-                Some(proto::gossip_message::GossipMessage::MempoolMessage(message)) => {
-                    if let Some(mempool_message_proto) = message.mempool_message {
-                        let mempool_message = match mempool_message_proto {
-                            proto::mempool_message::MempoolMessage::UserMessage(message) => {
-                                let mut message_with_data = message.clone();
-                                message_bytes_decode(&mut message_with_data);
-                                MempoolMessage::UserMessage(message_with_data)
-                            }
-                        };
-                        Some(SystemMessage::Mempool(MempoolRequest::AddMessage(
-                            mempool_message,
-                            MempoolSource::Gossip,
-                            None,
-                        )))
-                    } else {
-                        warn!("Unknown mempool message from peer: {}", peer_id);
-                        None
-                    }
-                }
-                None => {
-                    warn!("Empty message from peer: {}", peer_id);
-                    None
-                }
-            },
+            Ok(gossip_message) => self.map_gossip_message(peer_id, source, gossip_message),
             Err(e) => {
                 warn!("Failed to decode gossip message: {}", e);
+                None
+            }
+        }
+    }
+
+    /// Like [`Self::map_gossip_bytes_to_system_message`], for an already decoded message.
+    fn map_gossip_message(
+        &mut self,
+        peer_id: PeerId,
+        source: Option<PeerId>,
+        gossip_message: proto::GossipMessage,
+    ) -> Option<SystemMessage> {
+        match gossip_message.gossip_message {
+            Some(gossip_message::GossipMessage::ContactInfoMessage(contact_info)) => {
+                self.handle_contact_info(contact_info, peer_id);
+                None
+            }
+
+            Some(proto::gossip_message::GossipMessage::ReadNodeMessage(read_node_message)) => {
+                let read_node_message = read_node_message.read_node_message;
+                match read_node_message {
+                    None => None,
+                    Some(read_node_message) => match read_node_message {
+                        read_node_message::ReadNodeMessage::DecidedValue(decided_value) => {
+                            Some(SystemMessage::DecidedValueForReadNode(decided_value))
+                        }
+                    },
+                }
+            }
+
+            Some(proto::gossip_message::GossipMessage::FullProposal(full_proposal)) => {
+                let full_proposal = match WellFormedProposal::try_from(full_proposal) {
+                    Ok(full_proposal) => full_proposal,
+                    Err(err) => {
+                        warn!(
+                            peer_id = peer_id.to_string(),
+                            "Dropping malformed full proposal: {}", err
+                        );
+                        return None;
+                    }
+                };
+                let height = full_proposal.height();
+                debug!(
+                    "Received block with height {} from peer: {}",
+                    height, peer_id
+                );
+                // Gossipsub runs in strict mode, so `source` is the signature-checked author.
+                // A validator's gossip identity is its consensus key, so this checks that the
+                // named proposer published this proposal.
+                let proposer = peer_id_from_validator_key(&full_proposal.proposer_address().0);
+                let Some(author) = source.filter(|author| proposer == Some(*author)) else {
+                    warn!(
+                        peer_id = peer_id.to_string(),
+                        height = height.to_string(),
+                        "Dropping full proposal not published by its proposer"
+                    );
+                    return None;
+                };
+                let malachite_peer_id = MalachitePeerId::from_libp2p(&author);
+                let bytes = Bytes::from(full_proposal.proposal().encode_to_vec());
+                let event = MalachiteNetworkEvent::Message(
+                    Channel::ProposalParts,
+                    malachite_peer_id,
+                    bytes,
+                );
+                let shard = MalachiteEventShard::Shard(height.shard_index);
+                Some(SystemMessage::MalachiteNetwork(shard, event))
+            }
+            Some(proto::gossip_message::GossipMessage::Consensus(signed_consensus_msg)) => {
+                let signer = match &signed_consensus_msg.consensus_message {
+                    Some(proto::consensus_message::ConsensusMessage::Proposal(proposal)) => {
+                        &proposal.proposer
+                    }
+                    Some(proto::consensus_message::ConsensusMessage::Vote(vote)) => &vote.voter,
+                    None => {
+                        warn!(
+                            peer_id = peer_id.to_string(),
+                            "Dropping empty consensus message"
+                        );
+                        return None;
+                    }
+                };
+                // Gossipsub runs in strict mode, so `source` is the signature-checked author.
+                // A validator's gossip identity is its consensus key, so this checks that the
+                // named proposer or voter published this message.
+                let signer = peer_id_from_validator_key(signer);
+                let Some(author) = source.filter(|author| signer == Some(*author)) else {
+                    warn!(
+                        peer_id = peer_id.to_string(),
+                        "Dropping consensus message not published by its signer"
+                    );
+                    return None;
+                };
+                let malachite_peer_id = MalachitePeerId::from_libp2p(&author);
+                let bytes = Bytes::from(signed_consensus_msg.encode_to_vec());
+                let event =
+                    MalachiteNetworkEvent::Message(Channel::Consensus, malachite_peer_id, bytes);
+                let shard_result = signed_consensus_msg.shard_id();
+                if shard_result.is_err() {
+                    warn!("Failed to get shard id from consensus message");
+                    return None;
+                }
+                let shard = MalachiteEventShard::Shard(shard_result.unwrap());
+                Some(SystemMessage::MalachiteNetwork(shard, event))
+            }
+            Some(proto::gossip_message::GossipMessage::Status(status)) => {
+                let encoded = status.encode_to_vec();
+                let Some(height) = status.height else {
+                    warn!(
+                        "Received status message without height from peer: {}",
+                        peer_id
+                    );
+                    return None;
+                };
+                let shard = MalachiteEventShard::Shard(height.shard_index);
+                let malachite_peer_id = MalachitePeerId::from_libp2p(&peer_id);
+                let event = MalachiteNetworkEvent::Message(
+                    Channel::Sync,
+                    malachite_peer_id,
+                    Bytes::from(encoded),
+                );
+                Some(SystemMessage::MalachiteNetwork(shard, event))
+            }
+            Some(proto::gossip_message::GossipMessage::MempoolMessage(message)) => {
+                if let Some(mempool_message_proto) = message.mempool_message {
+                    let mempool_message = match mempool_message_proto {
+                        proto::mempool_message::MempoolMessage::UserMessage(message) => {
+                            let mut message_with_data = message.clone();
+                            message_bytes_decode(&mut message_with_data);
+                            MempoolMessage::UserMessage(message_with_data)
+                        }
+                    };
+                    Some(SystemMessage::Mempool(MempoolRequest::AddMessage(
+                        mempool_message,
+                        MempoolSource::Gossip,
+                        None,
+                    )))
+                } else {
+                    warn!("Unknown mempool message from peer: {}", peer_id);
+                    None
+                }
+            }
+            None => {
+                warn!("Empty message from peer: {}", peer_id);
                 None
             }
         }
@@ -1631,6 +1712,10 @@ impl SnapchainGossip {
                 self.diagnostics_requests.insert(request_id, channel);
                 None
             }
+            Some(GossipEvent::SetConsensusPublishers(peers)) => {
+                self.set_consensus_publishers(peers);
+                None
+            }
             None => None,
         }
     }
@@ -1802,10 +1887,11 @@ pub(crate) enum GossipRoute {
 }
 
 pub(crate) fn route_gossip_message(
-    is_mempool_topic: bool,
+    topic: GossipTopicKind,
     system_message: Option<SystemMessage>,
 ) -> GossipRoute {
     use gossipsub::MessageAcceptance::{Accept, Ignore, Reject};
+    let is_mempool_topic = topic == GossipTopicKind::Mempool;
     match (is_mempool_topic, system_message) {
         (true, Some(SystemMessage::Mempool(MempoolRequest::AddMessage(message, source, _)))) => {
             GossipRoute::AwaitMempool(message, source)
@@ -1816,8 +1902,98 @@ pub(crate) fn route_gossip_message(
         (true, Some(_)) | (false, Some(SystemMessage::Mempool(_))) => GossipRoute::Verdict(Reject),
         (true, None) => GossipRoute::Verdict(Ignore),
         (false, Some(system_message)) => GossipRoute::Deliver(system_message),
-        (false, None) => GossipRoute::Verdict(Accept),
+        // Contact info is handled during mapping and has nothing to deliver; anything else that
+        // maps to nothing failed a check and must not be relayed.
+        (false, None) if topic == GossipTopicKind::ContactInfo => GossipRoute::Verdict(Accept),
+        (false, None) => GossipRoute::Verdict(Reject),
     }
+}
+
+/// Largest mempool-topic message accepted. A user message's data is at most 64 KiB
+/// (`LinkCompactState`), and a gossiped message can carry it twice (`data` and `data_bytes`).
+pub(crate) const MAX_MEMPOOL_GOSSIP_BYTES: usize = 256 * 1024;
+
+/// Largest contact-info or read-node status message accepted. Both are a few hundred bytes.
+pub(crate) const MAX_SMALL_GOSSIP_BYTES: usize = 64 * 1024;
+
+/// The topics this node subscribes to, with what each may carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GossipTopicKind {
+    Consensus,
+    Mempool,
+    DecidedValues,
+    ReadNodePeerStatuses,
+    ContactInfo,
+}
+
+impl GossipTopicKind {
+    pub(crate) fn of(topic: &gossipsub::TopicHash) -> Option<Self> {
+        match topic.as_str() {
+            CONSENSUS_TOPIC => Some(Self::Consensus),
+            MEMPOOL_TOPIC => Some(Self::Mempool),
+            DECIDED_VALUES => Some(Self::DecidedValues),
+            READ_NODE_PEER_STATUSES => Some(Self::ReadNodePeerStatuses),
+            CONTACT_INFO => Some(Self::ContactInfo),
+            _ => None,
+        }
+    }
+
+    /// Largest message accepted on this topic, checked before decoding. Decoding can
+    /// allocate far more than the message's size, so the topics anyone may publish on are
+    /// capped near their largest valid message. Validator-only topics keep the transport cap.
+    pub(crate) fn max_message_bytes(self) -> usize {
+        match self {
+            Self::Consensus | Self::DecidedValues => MAX_GOSSIP_MESSAGE_SIZE,
+            Self::Mempool => MAX_MEMPOOL_GOSSIP_BYTES,
+            Self::ReadNodePeerStatuses | Self::ContactInfo => MAX_SMALL_GOSSIP_BYTES,
+        }
+    }
+
+    /// Whether only validators publish on this topic.
+    pub(crate) fn validators_only(self) -> bool {
+        matches!(self, Self::Consensus | Self::DecidedValues)
+    }
+
+    /// Whether `message` is content this topic carries.
+    pub(crate) fn carries(self, message: &proto::GossipMessage) -> bool {
+        use gossip_message::GossipMessage as Content;
+        matches!(
+            (self, &message.gossip_message),
+            (Self::Consensus, Some(Content::Consensus(_)))
+                | (Self::Consensus, Some(Content::FullProposal(_)))
+                | (Self::Consensus, Some(Content::Status(_)))
+                | (Self::Mempool, Some(Content::MempoolMessage(_)))
+                | (Self::DecidedValues, Some(Content::ReadNodeMessage(_)))
+                | (Self::ReadNodePeerStatuses, Some(Content::Status(_)))
+                | (Self::ContactInfo, Some(Content::ContactInfoMessage(_)))
+        )
+    }
+}
+
+/// Checks a received message against its topic before it is decoded. On failure, returns
+/// the verdict to report and a reason for metrics. A message from a peer that isn't a
+/// validator is ignored rather than rejected, so a node outside the validator set that
+/// still publishes statuses isn't penalized.
+pub(crate) fn screen_gossip_message(
+    message: &gossipsub::Message,
+    consensus_publishers: Option<&HashSet<PeerId>>,
+) -> Result<GossipTopicKind, (gossipsub::MessageAcceptance, &'static str)> {
+    use gossipsub::MessageAcceptance::{Ignore, Reject};
+    let topic = GossipTopicKind::of(&message.topic).ok_or((Reject, "unknown_topic"))?;
+    if message.data.len() > topic.max_message_bytes() {
+        return Err((Reject, "too_large"));
+    }
+    if topic.validators_only() {
+        if let Some(publishers) = consensus_publishers {
+            let from_validator = message
+                .source
+                .is_some_and(|author| publishers.contains(&author));
+            if !from_validator {
+                return Err((Ignore, "not_validator"));
+            }
+        }
+    }
+    Ok(topic)
 }
 
 /// The gossip verdict for a mempool message, given the mempool's answer or `None` when there
