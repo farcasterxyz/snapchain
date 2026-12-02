@@ -8,7 +8,7 @@
 //!
 //! A connection is idle when no request is in flight, so HTTP/2 pings and other traffic
 //! that isn't a request don't keep it open. The servers mark requests with
-//! [`GuardedStream::begin_request`] (HTTP/1) or [`TrackRequestsLayer`] (gRPC).
+//! [`GuardedStream::begin_request`] (HTTP/1) or [`TrackRequests`] (gRPC).
 
 use crate::utils::statsd_wrapper::StatsdClientWrapper;
 use bytes::Bytes;
@@ -564,50 +564,38 @@ impl AsyncWrite for GuardedStream {
     }
 }
 
-/// Tower layer for the gRPC server: keeps each request in flight on its connection until
-/// the response body ends, and fails a request whose body is still arriving after
-/// `request_body_timeout`.
-#[derive(Clone)]
-pub struct TrackRequestsLayer {
-    request_body_timeout: Duration,
-}
-
-impl TrackRequestsLayer {
-    pub fn new(request_body_timeout: Duration) -> Self {
-        Self {
-            request_body_timeout,
-        }
-    }
-}
-
-impl<S> tower::Layer<S> for TrackRequestsLayer {
-    type Service = TrackRequests<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        TrackRequests {
-            inner,
-            request_body_timeout: self.request_body_timeout,
-        }
-    }
-}
-
+/// Wraps a gRPC service so each request stays in flight on its connection until the
+/// response body ends, and fails a request whose body is still arriving after
+/// `request_body_timeout`. Wrap every service added to the server.
 #[derive(Clone)]
 pub struct TrackRequests<S> {
     inner: S,
     request_body_timeout: Duration,
 }
 
-impl<S, ResBody> tower::Service<tonic::codegen::http::Request<tonic::body::BoxBody>>
+impl<S> TrackRequests<S> {
+    pub fn new(inner: S, request_body_timeout: Duration) -> Self {
+        Self {
+            inner,
+            request_body_timeout,
+        }
+    }
+}
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for TrackRequests<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> tonic::codegen::Service<tonic::codegen::http::Request<tonic::body::BoxBody>>
     for TrackRequests<S>
 where
-    S: tower::Service<
+    S: tonic::codegen::Service<
         tonic::codegen::http::Request<tonic::body::BoxBody>,
-        Response = tonic::codegen::http::Response<ResBody>,
+        Response = tonic::codegen::http::Response<tonic::body::BoxBody>,
     >,
     S::Future: Send + 'static,
-    ResBody: Unpin,
 {
-    type Response = tonic::codegen::http::Response<TrackedBody<ResBody>>;
+    type Response = tonic::codegen::http::Response<tonic::body::BoxBody>;
     type Error = S::Error;
     type Future = BoxFuture<'static, Result<Self::Response, Self::Error>>;
 
@@ -628,9 +616,11 @@ where
         let response = self.inner.call(request);
         Box::pin(async move {
             let response = response.await?;
-            Ok(response.map(|body| TrackedBody {
-                inner: body,
-                _guard: guard,
+            Ok(response.map(|body| {
+                tonic::body::boxed(TrackedBody {
+                    inner: body,
+                    _guard: guard,
+                })
             }))
         })
     }
@@ -638,7 +628,7 @@ where
 
 /// A response body that holds its request's [`RequestGuard`] until the body is dropped,
 /// so a streaming response keeps its connection in use.
-pub struct TrackedBody<B> {
+struct TrackedBody<B> {
     inner: B,
     _guard: Option<RequestGuard>,
 }

@@ -1,7 +1,7 @@
 //! Connection handling for the public gRPC and HTTP listeners.
 
 use serial_test::serial;
-use snapchain::network::api_listener::{ApiListener, Config, TrackRequestsLayer};
+use snapchain::network::api_listener::{ApiListener, Config, TrackRequests};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -298,8 +298,10 @@ async fn start_grpc(config: Config, delay: Duration) -> SocketAddr {
     let listener = ApiListener::new(listener, &config, "test", None);
     tokio::spawn(async move {
         let result = tonic::transport::Server::builder()
-            .layer(TrackRequestsLayer::new(config.request_body_timeout()))
-            .add_service(SlowResponse { delay })
+            .add_service(TrackRequests::new(
+                SlowResponse { delay },
+                config.request_body_timeout(),
+            ))
             .serve_with_incoming(listener.into_incoming())
             .await;
         eprintln!("grpc server stopped: {result:?}");

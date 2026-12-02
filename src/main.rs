@@ -9,7 +9,7 @@ use snapchain::mempool::l1_validator::L1Validator;
 use snapchain::mempool::mempool::{Mempool, MempoolRequest, RateLimits, ReadNodeMempool};
 use snapchain::mempool::routing;
 use snapchain::network::admin_server::MyAdminService;
-use snapchain::network::api_listener::{ApiListener, TrackRequestsLayer};
+use snapchain::network::api_listener::{ApiListener, TrackRequests};
 use snapchain::network::gossip::{GossipEvent, SnapchainGossip};
 use snapchain::network::http_server::HubHttpServiceImpl;
 use snapchain::network::replication::{self, ReplicationServer, Replicator};
@@ -161,21 +161,22 @@ async fn start_servers(
         };
         let listener = ApiListener::new(listener, &grpc_connections, "grpc", Some(grpc_statsd));
         info!(grpc_addr = grpc_addr, "GrpcService listening",);
+        let body_timeout = grpc_connections.request_body_timeout();
         let mut server = Server::builder()
             .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
             .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
-            .layer(TrackRequestsLayer::new(
-                grpc_connections.request_body_timeout(),
-            ))
-            .add_service(HubServiceServer::from_arc(grpc_service));
+            .add_service(TrackRequests::new(
+                HubServiceServer::from_arc(grpc_service),
+                body_timeout,
+            ));
 
         if admin_service.enabled() {
             let admin_service = AdminServiceServer::new(admin_service);
-            server = server.add_service(admin_service);
+            server = server.add_service(TrackRequests::new(admin_service, body_timeout));
         }
 
         if let Some(replication_service) = replication_service {
-            server = server.add_service(replication_service);
+            server = server.add_service(TrackRequests::new(replication_service, body_timeout));
         }
 
         let resp = server.serve_with_incoming(listener.into_incoming()).await;
