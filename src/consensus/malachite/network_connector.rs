@@ -12,10 +12,16 @@ use informalsystems_malachitebft_network::PeerId as MalachitePeerId;
 use informalsystems_malachitebft_network::{Channel, Event};
 use informalsystems_malachitebft_sync::{self as sync, RawMessage};
 use libp2p::request_response;
+use libp2p::Multiaddr;
+use ractor::concurrency::JoinHandle;
 use ractor::{Actor, ActorProcessingErr, ActorRef};
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info, trace};
+
+/// How often a listen address is re-announced to the shard's consensus actor until it starts.
+const LISTENING_RESEND_INTERVAL: Duration = Duration::from_secs(1);
 
 pub type MalachiteNetworkActorMsg = Msg<SnapchainValidatorContext>;
 pub type MalachiteNetworkEvent = Event;
@@ -32,6 +38,8 @@ pub struct NetworkConnectorState {
     gossip_tx: mpsc::Sender<GossipEvent<SnapchainValidatorContext>>,
     statsd: StatsdClientWrapper,
     sync_peers: Option<HashSet<MalachitePeerId>>,
+    listen_addrs: HashSet<Multiaddr>,
+    listening_resends: Vec<JoinHandle<()>>,
 }
 
 pub struct NetworkConnectorArgs {
@@ -82,6 +90,8 @@ where
             peer_id: args.peer_id,
             statsd: args.statsd,
             sync_peers: args.sync_peers,
+            listen_addrs: HashSet::new(),
+            listening_resends: Vec::new(),
         })
     }
 
@@ -95,7 +105,7 @@ where
 
     async fn handle(
         &self,
-        _myself: ActorRef<Msg<SnapchainValidatorContext>>,
+        myself: ActorRef<Msg<SnapchainValidatorContext>>,
         msg: Msg<SnapchainValidatorContext>,
         state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
@@ -107,6 +117,8 @@ where
             statsd,
             peer_id: _,
             sync_peers,
+            listen_addrs,
+            listening_resends,
         } = state;
 
         match msg {
@@ -115,20 +127,24 @@ where
                 info!("consensus_trace: Subscribed to port");
             }
 
-            Msg::Publish(msg) => match msg {
-                SignedConsensusMsg::Vote(vote) => {
-                    gossip_tx
-                        .send(GossipEvent::BroadcastSignedVote(vote))
-                        .await?;
+            Msg::Publish(msg) => {
+                stop_listening_resends(listening_resends);
+                match msg {
+                    SignedConsensusMsg::Vote(vote) => {
+                        gossip_tx
+                            .send(GossipEvent::BroadcastSignedVote(vote))
+                            .await?;
+                    }
+                    SignedConsensusMsg::Proposal(proposal) => {
+                        gossip_tx
+                            .send(GossipEvent::BroadcastSignedProposal(proposal))
+                            .await?;
+                    }
                 }
-                SignedConsensusMsg::Proposal(proposal) => {
-                    gossip_tx
-                        .send(GossipEvent::BroadcastSignedProposal(proposal))
-                        .await?;
-                }
-            },
+            }
 
             Msg::PublishProposalPart(msg) => {
+                stop_listening_resends(listening_resends);
                 if let Some(full_proposal) = msg.content.as_data() {
                     gossip_tx
                         .send(GossipEvent::BroadcastFullProposal(full_proposal.clone()))
@@ -182,7 +198,19 @@ where
 
             Msg::NewEvent(Event::Listening(addr)) => {
                 output_port.send(NetworkEvent::Listening(addr.clone()));
-                info!("consensus_trace: Sent listening on {addr}");
+                if listen_addrs.insert(addr.clone()) {
+                    info!("consensus_trace: Sent listening on {addr}");
+                    // The gossip layer announces each address once, and a shard's consensus
+                    // starts only on seeing it. The output port is bounded and drops its oldest
+                    // events when a subscriber lags behind a startup burst, so keep announcing
+                    // until the shard starts publishing. Repeats are no-ops for a started shard.
+                    let resend = addr.clone();
+                    listening_resends.push(
+                        myself.send_interval(LISTENING_RESEND_INTERVAL, move || {
+                            Msg::NewEvent(Event::Listening(resend.clone()))
+                        }),
+                    );
+                }
             }
 
             Msg::NewEvent(Event::PeerConnected(peer_id)) => {
@@ -371,5 +399,11 @@ where
         _state: &mut Self::State,
     ) -> Result<(), ActorProcessingErr> {
         Ok(())
+    }
+}
+
+fn stop_listening_resends(listening_resends: &mut Vec<JoinHandle<()>>) {
+    for handle in listening_resends.drain(..) {
+        handle.abort();
     }
 }
