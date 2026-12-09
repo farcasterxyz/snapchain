@@ -612,8 +612,11 @@ if [ "$1" == "logs" ]; then
 fi
 
 if [ "$1" == "autoupgrade" ]; then
-    # Autoupgrade cronjob needs the correct $PATH entries
-    if [[ ! -f ~/.bashrc ]]; then
+    # Autoupgrade cronjob needs the correct $PATH entries. Cron runs with a
+    # minimal PATH, and many .bashrc files return early for non-interactive
+    # shells, so set a baseline PATH first and then load .bashrc if present.
+    export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+    if [[ -f ~/.bashrc ]]; then
       source ~/.bashrc
     fi
 
