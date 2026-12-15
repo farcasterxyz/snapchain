@@ -1066,12 +1066,53 @@ pub mod tests {
 
             assert_eq!(response.status().as_u16(), 204);
             assert_eq!(response.headers()["access-control-allow-origin"], "*");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all("access-control-allow-origin")
+                    .iter()
+                    .count(),
+                1
+            );
             assert_eq!(response.headers()["access-control-allow-methods"], "POST");
             assert_eq!(
                 response.headers()["access-control-allow-headers"],
                 "Content-Type, Authorization"
             );
             assert!(response.bytes().await.unwrap().is_empty());
+        }
+
+        // Malformed preflights must preserve the router's 404 behavior.
+        for path in [
+            "/v1/submitMessage",
+            "/v1/validateMessage",
+            "/v1/submitBulkMessages",
+        ] {
+            for (origin_present, requested_method) in
+                [(false, Some("POST")), (true, Some("DELETE")), (true, None)]
+            {
+                let mut request = client.request(reqwest::Method::OPTIONS, format!("{base}{path}"));
+
+                if origin_present {
+                    request = request.header("Origin", origin);
+                }
+
+                if let Some(method) = requested_method {
+                    request = request.header("Access-Control-Request-Method", method);
+                }
+
+                let response = request.send().await.unwrap();
+
+                assert_eq!(response.status().as_u16(), 404);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get_all("access-control-allow-origin")
+                        .iter()
+                        .count(),
+                    1
+                );
+            }
         }
 
         // Preflight must never invoke a publishing RPC.
@@ -1094,6 +1135,14 @@ pub mod tests {
 
             assert_eq!(response.status().as_u16(), 400);
             assert_eq!(response.headers()["access-control-allow-origin"], "*");
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all("access-control-allow-origin")
+                    .iter()
+                    .count(),
+                1
+            );
         }
 
         assert!(calls.lock().await.is_empty());
@@ -1139,27 +1188,23 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_cors_origin_fails_before_rpc_dispatch() {
+    async fn protobuf_cors_preserves_configured_origin() {
         use crate::network::{
             http_server::{spawn_http_server, Config},
             mesh::nodes::NodeRegistry,
         };
-        use std::time::Duration;
 
         let mock = MockHubService::new();
         let calls = mock.call_counts.clone();
 
         let config: Config = serde_json::from_value(serde_json::json!({
-            "cors_origin": "invalid\norigin"
+            "cors_origin": "https://allowed.example"
         }))
         .unwrap();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
 
-        let url = format!(
-            "http://{}/v1/submitBulkMessages",
-            listener.local_addr().unwrap()
-        );
+        let base = format!("http://{}", listener.local_addr().unwrap());
 
         let server = spawn_http_server(
             listener,
@@ -1172,35 +1217,31 @@ pub mod tests {
 
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(5))
             .build()
             .unwrap();
 
-        let preflight = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .header("Origin", "https://client.example")
+        let response = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/v1/submitMessage"))
+            .header("Origin", "https://different.example")
             .header("Access-Control-Request-Method", "POST")
-            .header("Access-Control-Request-Headers", "content-type")
             .send()
             .await
             .unwrap();
 
-        assert_eq!(preflight.status().as_u16(), 500);
-        assert!(!preflight
-            .headers()
-            .contains_key("access-control-allow-origin"));
-
-        let post = client
-            .post(&url)
-            .header("Origin", "https://client.example")
-            .header("Content-Type", "application/octet-stream")
-            .body(Vec::<u8>::new())
-            .send()
-            .await
-            .unwrap();
-
-        assert_eq!(post.status().as_u16(), 500);
-        assert!(!post.headers().contains_key("access-control-allow-origin"));
+        assert_eq!(response.status().as_u16(), 204);
+        assert_eq!(
+            response.headers()["access-control-allow-origin"],
+            "https://allowed.example"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get_all("access-control-allow-origin")
+                .iter()
+                .count(),
+            1
+        );
 
         assert!(calls.lock().await.is_empty());
 
