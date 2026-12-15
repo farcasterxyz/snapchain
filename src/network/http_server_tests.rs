@@ -33,6 +33,12 @@ pub mod tests {
             &self,
             _request: Request<Message>,
         ) -> Result<Response<Message>, Status> {
+            *self
+                .call_counts
+                .lock()
+                .await
+                .entry("submit_message".to_string())
+                .or_insert(0) += 1;
             let message = Message::default();
             Ok(Response::new(message))
         }
@@ -41,6 +47,25 @@ pub mod tests {
             &self,
             _request: Request<SubmitBulkMessagesRequest>,
         ) -> Result<Response<SubmitBulkMessagesResponse>, Status> {
+            *self
+                .call_counts
+                .lock()
+                .await
+                .entry("submit_bulk_messages".to_string())
+                .or_insert(0) += 1;
+            if _request
+                .metadata()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                == Some("Bearer synthetic-test")
+            {
+                *self
+                    .call_counts
+                    .lock()
+                    .await
+                    .entry("bulk_authorization_forwarded".to_string())
+                    .or_insert(0) += 1;
+            }
             let response = SubmitBulkMessagesResponse::default();
             Ok(Response::new(response))
         }
@@ -49,6 +74,12 @@ pub mod tests {
             &self,
             _request: Request<Message>,
         ) -> Result<Response<ValidationResponse>, Status> {
+            *self
+                .call_counts
+                .lock()
+                .await
+                .entry("validate_message".to_string())
+                .or_insert(0) += 1;
             let response = ValidationResponse::default();
             Ok(Response::new(response))
         }
@@ -982,5 +1013,128 @@ pub mod tests {
         .unwrap();
         assert_eq!(no["following"], false);
         assert!(no.get("followedAt").is_none());
+    }
+
+    #[tokio::test]
+    async fn protobuf_cors_http_round_trip() {
+        use crate::network::{
+            http_server::{spawn_http_server, Config},
+            mesh::nodes::NodeRegistry,
+        };
+        use std::time::Duration;
+
+        let mock = MockHubService::new();
+        let calls = mock.call_counts.clone();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let base = format!("http://{}", listener.local_addr().unwrap());
+
+        let server = spawn_http_server(
+            listener,
+            HubHttpServiceImpl {
+                service: Arc::new(mock),
+            },
+            Config::default(),
+            Arc::new(NodeRegistry::builtin()),
+        );
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let origin = "https://client.example";
+
+        for path in [
+            "/v1/submitMessage",
+            "/v1/validateMessage",
+            "/v1/submitBulkMessages",
+        ] {
+            let response = client
+                .request(reqwest::Method::OPTIONS, format!("{base}{path}"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header(
+                    "Access-Control-Request-Headers",
+                    "authorization,content-type",
+                )
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status().as_u16(), 204);
+            assert_eq!(response.headers()["access-control-allow-origin"], "*");
+            assert_eq!(response.headers()["access-control-allow-methods"], "POST");
+            assert_eq!(
+                response.headers()["access-control-allow-headers"],
+                "Content-Type, Authorization"
+            );
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+
+        // Preflight must never invoke a publishing RPC.
+        assert!(calls.lock().await.is_empty());
+
+        // Real POST requests still require the protobuf content type.
+        for path in [
+            "/v1/submitMessage",
+            "/v1/validateMessage",
+            "/v1/submitBulkMessages",
+        ] {
+            let response = client
+                .post(format!("{base}{path}"))
+                .header("Origin", origin)
+                .header("Content-Type", "text/plain")
+                .body("invalid")
+                .send()
+                .await
+                .unwrap();
+
+            assert_eq!(response.status().as_u16(), 400);
+            assert_eq!(response.headers()["access-control-allow-origin"], "*");
+        }
+
+        assert!(calls.lock().await.is_empty());
+
+        // An empty protobuf bulk request is sufficient to exercise
+        // decoding, routing and authorization metadata forwarding
+        // against the mock service.
+        let response = client
+            .post(format!("{base}/v1/submitBulkMessages"))
+            .header("Origin", origin)
+            .header("Content-Type", "application/octet-stream")
+            .header("Authorization", "Bearer synthetic-test")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(response.headers()["access-control-allow-origin"], "*");
+
+        {
+            let counts = calls.lock().await;
+
+            assert_eq!(counts.get("submit_bulk_messages"), Some(&1));
+            assert_eq!(counts.get("bulk_authorization_forwarded"), Some(&1));
+            assert!(!counts.contains_key("submit_message"));
+            assert!(!counts.contains_key("validate_message"));
+        }
+
+        // Do not accidentally advertise unsupported endpoints.
+        let response = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/v1/unknown"))
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status().as_u16(), 404);
+
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
     }
 }
