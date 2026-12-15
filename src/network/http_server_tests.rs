@@ -45,7 +45,7 @@ pub mod tests {
 
         async fn submit_bulk_messages(
             &self,
-            _request: Request<SubmitBulkMessagesRequest>,
+            request: Request<SubmitBulkMessagesRequest>,
         ) -> Result<Response<SubmitBulkMessagesResponse>, Status> {
             *self
                 .call_counts
@@ -53,7 +53,7 @@ pub mod tests {
                 .await
                 .entry("submit_bulk_messages".to_string())
                 .or_insert(0) += 1;
-            if _request
+            if request
                 .metadata()
                 .get("authorization")
                 .and_then(|value| value.to_str().ok())
@@ -1133,6 +1133,76 @@ pub mod tests {
             .unwrap();
 
         assert_eq!(response.status().as_u16(), 404);
+
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn invalid_cors_origin_fails_before_rpc_dispatch() {
+        use crate::network::{
+            http_server::{spawn_http_server, Config},
+            mesh::nodes::NodeRegistry,
+        };
+        use std::time::Duration;
+
+        let mock = MockHubService::new();
+        let calls = mock.call_counts.clone();
+
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "cors_origin": "invalid\norigin"
+        }))
+        .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let url = format!(
+            "http://{}/v1/submitBulkMessages",
+            listener.local_addr().unwrap()
+        );
+
+        let server = spawn_http_server(
+            listener,
+            HubHttpServiceImpl {
+                service: Arc::new(mock),
+            },
+            config,
+            Arc::new(NodeRegistry::builtin()),
+        );
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, &url)
+            .header("Origin", "https://client.example")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(preflight.status().as_u16(), 500);
+        assert!(!preflight
+            .headers()
+            .contains_key("access-control-allow-origin"));
+
+        let post = client
+            .post(&url)
+            .header("Origin", "https://client.example")
+            .header("Content-Type", "application/octet-stream")
+            .body(Vec::<u8>::new())
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(post.status().as_u16(), 500);
+        assert!(!post.headers().contains_key("access-control-allow-origin"));
+
+        assert!(calls.lock().await.is_empty());
 
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
