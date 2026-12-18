@@ -2796,6 +2796,12 @@ async fn test_http_server_smoke() {
     let http_service = HubHttpServiceImpl {
         service: network.first_live_node().hub_service(),
     };
+    let listener = snapchain::network::api_listener::ApiListener::new(
+        listener,
+        &snapchain::network::api_listener::Config::default(),
+        "http",
+        None,
+    );
     let _http_handle = spawn_http_server(
         listener,
         http_service,

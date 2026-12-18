@@ -9,6 +9,7 @@ use snapchain::mempool::l1_validator::L1Validator;
 use snapchain::mempool::mempool::{Mempool, MempoolRequest, RateLimits, ReadNodeMempool};
 use snapchain::mempool::routing;
 use snapchain::network::admin_server::MyAdminService;
+use snapchain::network::api_listener::{ApiListener, TrackRequests};
 use snapchain::network::gossip::{GossipEvent, SnapchainGossip};
 use snapchain::network::http_server::HubHttpServiceImpl;
 use snapchain::network::replication::{self, ReplicationServer, Replicator};
@@ -42,6 +43,11 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 const VERSION: Option<&str> = option_env!("CARGO_PKG_VERSION");
+
+/// Detects gRPC clients that vanished with a request in flight, such as an
+/// abandoned `Subscribe` stream. Idle connections are closed by the API listener.
+const GRPC_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const GRPC_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 async fn start_servers(
     app_config: &snapchain::cfg::Config,
@@ -126,23 +132,54 @@ async fn start_servers(
         None
     };
 
+    // Every node raises its fd limit, not only replicators: the API connection caps
+    // below are sized from it.
+    let fd_limit = Replicator::ensure_ulimit();
+    let mut api_connections = app_config.api_connections.clone();
+    api_connections.max_connections = api_connections.effective_max_connections(fd_limit);
+    info!(
+        fd_limit,
+        max_connections = api_connections.max_connections,
+        max_connections_per_ip = api_connections.max_connections_per_ip,
+        idle_timeout_secs = api_connections.idle_timeout_secs,
+        "API connection limits (per listener)"
+    );
+
     let grpc_service = service.clone();
     let grpc_shutdown_tx = shutdown_tx.clone();
+    let grpc_connections = api_connections.clone();
+    let grpc_statsd = statsd_client.clone();
 
     tokio::spawn(async move {
+        let listener = match TcpListener::bind(grpc_socket_addr).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!(grpc_addr = grpc_addr, error = ?e, "Failed to bind gRPC listener");
+                grpc_shutdown_tx.send(()).await.ok();
+                return;
+            }
+        };
+        let listener = ApiListener::new(listener, &grpc_connections, "grpc", Some(grpc_statsd));
         info!(grpc_addr = grpc_addr, "GrpcService listening",);
-        let mut server = Server::builder().add_service(HubServiceServer::from_arc(grpc_service));
+        let body_timeout = grpc_connections.request_body_timeout();
+        let mut server = Server::builder()
+            .http2_keepalive_interval(Some(GRPC_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(GRPC_KEEPALIVE_TIMEOUT))
+            .add_service(TrackRequests::new(
+                HubServiceServer::from_arc(grpc_service),
+                body_timeout,
+            ));
 
         if admin_service.enabled() {
             let admin_service = AdminServiceServer::new(admin_service);
-            server = server.add_service(admin_service);
+            server = server.add_service(TrackRequests::new(admin_service, body_timeout));
         }
 
         if let Some(replication_service) = replication_service {
-            server = server.add_service(replication_service);
+            server = server.add_service(TrackRequests::new(replication_service, body_timeout));
         }
 
-        let resp = server.serve(grpc_socket_addr).await;
+        let resp = server.serve_with_incoming(listener.into_incoming()).await;
 
         let msg = "grpc server stopped";
         match resp {
@@ -170,8 +207,10 @@ async fn start_servers(
         known_nodes = mesh_nodes.len(),
         "Mesh known-node registry loaded"
     );
+    let http_statsd = statsd_client.clone();
     tokio::spawn(async move {
         let listener = TcpListener::bind(http_socket_addr).await.unwrap();
+        let listener = ApiListener::new(listener, &api_connections, "http", Some(http_statsd));
         info!(http_addr = http_addr, "HttpService listening",);
         let accept_handle = snapchain::network::http_server::spawn_http_server(
             listener,
