@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 /**
-* A writer that will write data to multiple files, creating a new file when the current one
-* reaches the max size. The files are compressed using Gzip and the individual parts are
-* named chunk_XXXX.bin where XXXX is the part number.
-*
-* The writer will create the `base_path` directory if it does not exist.
-*/
+ * A writer that will write data to multiple files, creating a new file when the current one
+ * reaches the max size. The files are compressed using Gzip and the individual parts are
+ * named chunk_XXXX.bin where XXXX is the part number.
+ *
+ * The writer will create the `base_path` directory if it does not exist.
+ */
 pub(crate) struct MultiChunkWriter {
     base_path: PathBuf,
     current_part: usize,
