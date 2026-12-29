@@ -69,11 +69,9 @@ The `@latest` git tag is moved to each release commit, so a script upgrade picks
 - **Hour:** picked at random between 00:00 and 06:00 in the host's local timezone when the entry is created.
 - **Log:** `~/snapchain/snapchain-autoupgrade.log`.
 
-`autoupgrade` updates the script, re-fetches the compose and config files, restarts `statsd`, Grafana and the node, and then runs `docker system prune --volumes -f`.
+`autoupgrade` updates the script, re-fetches the compose and config files, restarts `statsd`, Grafana and the node, and then removes the `farcasterxyz/snapchain` images that the upgrade replaced. It does not touch other containers, images, networks or volumes on the Docker host.
 
-:::warning
-`docker system prune --volumes -f` applies to the whole Docker host, not just Snapchain. It removes stopped containers, unused networks, dangling images and unused anonymous volumes. If the host runs other Docker workloads, set `SKIP_CRONTAB=true` and upgrade by hand.
-:::
+To keep the replaced images, add `SKIP_DOCKER_CLEANUP=true` to `.env`.
 
 To turn auto-upgrade off, add `SKIP_CRONTAB=true` to `.env` and delete the existing entry with `sudo crontab -e` (Linux) or `crontab -e` (macOS).
 
