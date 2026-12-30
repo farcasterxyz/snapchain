@@ -17,6 +17,9 @@ SCRIPT_FILE_PATH="scripts/snapchain.sh"
 GRAFANA_DASHBOARD_JSON_PATH="grafana/grafana-dashboard.json"
 GRAFANA_INI_PATH="grafana/grafana.ini"
 
+# Docker image that docker-compose.yml runs, used to find old images to remove
+SNAPCHAIN_IMAGE="farcasterxyz/snapchain"
+
 install_jq() {
     if command -v jq >/dev/null 2>&1; then
         echo "✅ Dependencies are installed."
@@ -464,10 +467,39 @@ start_snapchain() {
     $COMPOSE_CMD up -d snapchain
 }
 
+# Print the ID of the local snapchain image, or nothing if it was never pulled
+snapchain_image_id() {
+  docker image inspect --format '{{.Id}}' "$SNAPCHAIN_IMAGE:latest" 2>/dev/null
+}
+
+# Remove the snapchain images that an upgrade left behind. Other projects may share this docker
+# host, so never prune anything else. Make sure to call this only when snapchain is already running
 cleanup() {
-  # Prune unused docker cruft. Make sure to call this only when hub is already running
-  echo "Pruning unused docker images and volumes"
-  docker system prune --volumes -f
+  local previous_image=$1
+
+  # skip removing old images if SKIP_DOCKER_CLEANUP is set to anything in the .env
+  if key_exists "SKIP_DOCKER_CLEANUP"; then
+    echo "✅ SKIP_DOCKER_CLEANUP exists in .env. Skipping docker cleanup."
+    return 0
+  fi
+
+  # Pulling a new "latest" leaves the image it replaces untagged. Docker's containerd image store
+  # also drops the repository name from that image, so it is looked up by its ID as well.
+  local old_images
+  old_images=$(docker images "$SNAPCHAIN_IMAGE" --filter "dangling=true" --quiet --no-trunc)
+  if [[ -n "$previous_image" && "$previous_image" != "$(snapchain_image_id)" ]]; then
+    old_images=$(printf '%s\n%s\n' "$old_images" "$previous_image")
+  fi
+  old_images=$(echo "$old_images" | sed '/^$/d' | sort -u)
+
+  if [[ -z "$old_images" ]]; then
+    echo "No old snapchain images to remove"
+    return 0
+  fi
+
+  # Docker refuses to remove an image that a container still uses. That must not fail the upgrade
+  echo "Removing old snapchain images"
+  echo "$old_images" | xargs docker rmi || echo "❗️ Some old snapchain images were kept"
 }
 
 set_compose_command() {
@@ -630,9 +662,10 @@ if [ "$1" == "autoupgrade" ]; then
     self_upgrade "$@"
     fetch_latest_docker_compose_and_dashboard
     ensure_grafana
+    previous_image=$(snapchain_image_id)
     start_snapchain
     sleep 5
-    cleanup
+    cleanup "$previous_image"
 
     echo "$(date) Completed snapchain autoupgrade"
 
@@ -650,6 +683,7 @@ if [ $# -eq 0 ] || [ "$1" == "help" ]; then
     echo "  help     Show this help"
     echo ""
     echo "add SKIP_CRONTAB=true to your .env to skip installing the autoupgrade crontab"
+    echo "add SKIP_DOCKER_CLEANUP=true to your .env to keep old snapchain docker images after an autoupgrade"
     exit 0
 fi
 
