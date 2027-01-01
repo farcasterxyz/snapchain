@@ -100,4 +100,6 @@ cargo test --test conformance_test generate_corpus -- --ignored --nocapture
 Then re-run the verifiers (`cargo test --test conformance_test`) and the TS verifier
 (`cd tests/client_parity_tests && yarn install && yarn test`), and sync the corpus into
 `farcasterxyz/protocol/vectors/`. The generator is deterministic: regenerating with no protocol
-change produces a byte-identical corpus (CI enforces this).
+change produces a byte-identical corpus. CI does not regenerate it. `conformance_golden` checks the
+committed messages and state roots, but not the manifest's descriptive fields, such as
+`description` and `engine_version`.
