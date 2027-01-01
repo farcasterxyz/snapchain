@@ -34,15 +34,67 @@ use crate::storage::store::account::{message_bytes_decode, message_decode};
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Config {
-    cors_origin: String,
+    #[serde(with = "serde_cors_origin")]
+    cors_origin: HeaderValue,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            cors_origin: "*".to_string(),
+            cors_origin: HeaderValue::from_static("*"),
         }
     }
+}
+
+mod serde_cors_origin {
+    use hyper::header::HeaderValue;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<HeaderValue, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let origin = String::deserialize(deserializer)?;
+
+        HeaderValue::from_str(&origin)
+            .map_err(|_| serde::de::Error::custom("Invalid HTTP CORS origin"))
+    }
+
+    pub fn serialize<S>(origin: &HeaderValue, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(origin.to_str().map_err(serde::ser::Error::custom)?)
+    }
+}
+
+// Protobuf POST requests require a browser CORS preflight.
+fn protobuf_cors_preflight<B>(req: &Request<B>) -> Option<Response<BoxBody<Bytes, Infallible>>> {
+    if !req.headers().contains_key("origin")
+        || !req
+            .headers()
+            .get("access-control-request-method")
+            .is_some_and(|method| method == "POST")
+    {
+        return None;
+    }
+
+    Some(
+        Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .header("Access-Control-Allow-Methods", "POST")
+            .header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization",
+            )
+            .header("Access-Control-Max-Age", "600")
+            .header(
+                "Vary",
+                "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+            )
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap(),
+    )
 }
 
 mod serdebase64 {
@@ -5218,6 +5270,15 @@ where
                 })
                 .await
             }
+            (
+                &Method::OPTIONS,
+                "/v1/validateMessage" | "/v1/submitMessage" | "/v1/submitBulkMessages",
+            ) => Ok(protobuf_cors_preflight(&req).unwrap_or_else(|| {
+                Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::from("Not Found")).boxed())
+                    .unwrap()
+            })),
             (&Method::POST, "/v1/validateMessage") => {
                 self.handle_protobuf_request::<ValidationResult, _>(
                     req,
@@ -5422,10 +5483,8 @@ where
         };
 
         if let Ok(res) = &mut response {
-            res.headers_mut().append(
-                "Access-Control-Allow-Origin",
-                HeaderValue::from_str(&config.cors_origin).unwrap(),
-            );
+            res.headers_mut()
+                .append("Access-Control-Allow-Origin", config.cors_origin.clone());
         }
 
         response
@@ -6473,5 +6532,89 @@ mod tests {
         .unwrap();
         let scopes = json.key_add_body.unwrap().scopes;
         assert_eq!(scopes, vec!["MESSAGE_TYPE_CAST_ADD".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod protobuf_cors_preflight_tests {
+    use super::*;
+
+    fn preflight(path: &str) -> Request<()> {
+        Request::builder()
+            .method(Method::OPTIONS)
+            .uri(path)
+            .header("Origin", "https://client.example")
+            .header("Access-Control-Request-Method", "POST")
+            .header("Access-Control-Request-Headers", "content-type")
+            .body(())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn protobuf_cors_preflight_supported_routes() {
+        for path in [
+            "/v1/submitMessage",
+            "/v1/validateMessage",
+            "/v1/submitBulkMessages",
+        ] {
+            let response = protobuf_cors_preflight(&preflight(path)).unwrap();
+
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-origin"));
+            assert_eq!(response.headers()["access-control-allow-methods"], "POST");
+            assert_eq!(
+                response.headers()["access-control-allow-headers"],
+                "Content-Type, Authorization"
+            );
+            assert!(!response
+                .headers()
+                .contains_key("access-control-allow-credentials"));
+            assert!(response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .is_empty());
+        }
+    }
+
+    #[test]
+    fn protobuf_cors_preflight_does_not_reflect_requested_headers() {
+        let mut request = preflight("/v1/submitMessage");
+
+        request.headers_mut().insert(
+            "access-control-request-headers",
+            HeaderValue::from_static("content-type,x-unexpected-header"),
+        );
+
+        let response = protobuf_cors_preflight(&request).unwrap();
+
+        assert_eq!(
+            response.headers()["access-control-allow-headers"],
+            "Content-Type, Authorization"
+        );
+    }
+
+    #[test]
+    fn protobuf_cors_preflight_requires_post_preflight() {
+        let mut request = preflight("/v1/submitMessage");
+
+        request.headers_mut().insert(
+            "access-control-request-method",
+            HeaderValue::from_static("DELETE"),
+        );
+
+        assert!(protobuf_cors_preflight(&request).is_none());
+    }
+
+    #[test]
+    fn protobuf_cors_preflight_requires_origin() {
+        let mut request = preflight("/v1/submitMessage");
+        request.headers_mut().remove("origin");
+
+        assert!(protobuf_cors_preflight(&request).is_none());
     }
 }

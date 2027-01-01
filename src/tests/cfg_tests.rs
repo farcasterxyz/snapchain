@@ -290,6 +290,75 @@ mod tests {
 
     #[test]
     #[serial]
+    fn cors_origin_configuration_round_trip() {
+        run_test(vec![clr("SNAPCHAIN_HTTP_SERVER__CORS_ORIGIN")], || {
+            for origin in ["*", "https://allowed.example"] {
+                let (_tmpdir, path) =
+                    write_config_file(&format!("[http_server]\ncors_origin = \"{origin}\""));
+
+                let config = load_and_merge_config(vec![
+                    "test_binary".to_string(),
+                    "--config-path".to_string(),
+                    path,
+                    "--check-config".to_string(),
+                ])
+                .unwrap();
+
+                assert!(config.check_config);
+
+                let serialized = serde_json::to_value(&config.http_server).unwrap();
+
+                assert_eq!(serialized["cors_origin"], origin);
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_cors_origin_fails_config_loading() {
+        run_test(vec![clr("SNAPCHAIN_HTTP_SERVER__CORS_ORIGIN")], || {
+            for check_config in [false, true] {
+                let (_tmpdir, path) = write_config_file(
+                    r#"[http_server]
+cors_origin = "invalid\norigin""#,
+                );
+
+                let mut args = vec!["test_binary".to_string(), "--config-path".to_string(), path];
+
+                if check_config {
+                    args.push("--check-config".to_string());
+                }
+
+                let error = load_and_merge_config(args).unwrap_err().to_string();
+
+                assert!(error.contains("cors_origin"), "{error}");
+                assert!(error.contains("Invalid HTTP CORS origin"), "{error}");
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn invalid_cors_origin_env_override_fails_config_loading() {
+        run_test(
+            vec![set("SNAPCHAIN_HTTP_SERVER__CORS_ORIGIN", "invalid\norigin")],
+            || {
+                let (_tmpdir, path) = write_config_file("[http_server]\ncors_origin = \"*\"");
+
+                let result = load_and_merge_config(vec![
+                    "test_binary".to_string(),
+                    "--config-path".to_string(),
+                    path,
+                    "--check-config".to_string(),
+                ]);
+
+                assert!(result.is_err());
+            },
+        );
+    }
+
+    #[test]
+    #[serial]
     fn test_missing_config_file() {
         run_test(vec![], || {
             let args = vec![
