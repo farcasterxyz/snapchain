@@ -87,6 +87,23 @@ jobs:
           cargo llvm-cov --workspace --lcov --output-path lcov.info --ignore-filename-regex 'proto/|src/perf/|src/bin/'
           cargo llvm-cov report --html --output-dir coverage --ignore-filename-regex 'proto/|src/perf/|src/bin/'
 
+      # The L0 conformance corpus is checked in and must be reproducible: regenerating it without a
+      # protocol change must produce no diff. A diff here means encoding/hash/signature/state-root
+      # output changed and the committed corpus (and the protocol-repo copy) needs regenerating.
+      #
+      # Runs through llvm-cov to reuse the coverage step's build, and discards the coverage output. To
+      # avoid compiling dependencies again, keep the same RUSTFLAGS and `--workspace` (which decides
+      # dependency features), and stay ahead of setup-python: it sets PKG_CONFIG_PATH, which
+      # invalidates aws-lc-sys and everything that depends on it.
+      - name: Check conformance corpus is up to date
+        working-directory: ./snapchain
+        env:
+          RUSTFLAGS: "-Dwarnings -A mismatched_lifetime_syntaxes"
+        run: |
+          cargo llvm-cov --no-clean --workspace --lcov --output-path /dev/null --test conformance_test -- --ignored --nocapture generate_corpus
+          git diff --exit-code -- tests/conformance/corpus \
+            || (echo "::error::Conformance corpus is stale. Run: cargo test --test conformance_test generate_corpus -- --ignored, then sync farcasterxyz/protocol/vectors/" && exit 1)
+
       - name: Set up Python
         if: github.event_name == 'pull_request'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
