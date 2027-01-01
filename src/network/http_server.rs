@@ -6,7 +6,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{body::Bytes, Method};
 use hyper::{HeaderMap, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use libp2p::PeerId;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,11 +15,11 @@ use std::future::Future;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tonic::async_trait;
 use tonic::metadata::MetadataValue;
-use tracing::error;
+use tracing::debug;
 
+use crate::network::api_listener::ApiListener;
 use crate::network::mesh::nodes::NodeRegistry;
 use crate::proto::{
     self, embed, hub_service_server::HubService, link_body::Target, message_data::Body, CastType,
@@ -5784,11 +5784,15 @@ where
     }
 }
 
-/// Spawns the HTTP accept loop against an already-bound `TcpListener`. Identical
-/// in behaviour to the inline server in `start_servers` (`src/main.rs`); extracted
-/// so integration tests can boot the same code path without duplicating it.
+/// Spawns the HTTP accept loop. Identical in behaviour to the server in `start_servers`
+/// (`src/main.rs`); extracted so integration tests can boot the same code path without
+/// duplicating it.
+///
+/// Each request is marked in flight on its connection, so the listener only closes or
+/// evicts connections between requests. A client must send each request's headers
+/// within the listener's idle timeout.
 pub fn spawn_http_server<S>(
-    listener: TcpListener,
+    mut listener: ApiListener,
     http_service: HubHttpServiceImpl<S>,
     config: Config,
     nodes: Arc<NodeRegistry>,
@@ -5796,29 +5800,34 @@ pub fn spawn_http_server<S>(
 where
     S: HubService + 'static,
 {
+    let header_read_timeout = listener.idle_timeout();
     tokio::spawn(async move {
         loop {
-            match listener.accept().await {
-                Ok((stream, _)) => {
-                    let io = TokioIo::new(stream);
-                    let config = config.clone();
-                    let service_clone = http_service.clone();
-                    let nodes = nodes.clone();
-                    tokio::spawn(async move {
-                        let router = Router::new(service_clone, nodes);
-                        if let Err(err) = http1::Builder::new()
-                            .serve_connection(io, service_fn(|r| router.handle(r, &config)))
-                            .await
-                        {
-                            error!("Error serving connection: {}", err);
-                        }
-                    });
+            let stream = listener.accept().await;
+            let connection = stream.connection_info();
+            let io = TokioIo::new(stream);
+            let config = config.clone();
+            let service_clone = http_service.clone();
+            let nodes = nodes.clone();
+            tokio::spawn(async move {
+                let router = Router::new(service_clone, nodes);
+                let mut builder = http1::Builder::new();
+                builder
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_read_timeout);
+                let service = service_fn(|r| {
+                    let request = connection.begin_request();
+                    let response = router.handle(r, &config);
+                    async move {
+                        let response = response.await;
+                        drop(request);
+                        response
+                    }
+                });
+                if let Err(err) = builder.serve_connection(io, service).await {
+                    debug!("Error serving connection: {}", err);
                 }
-                Err(e) => {
-                    error!("Error accepting connection: {}", e);
-                    break;
-                }
-            }
+            });
         }
     })
 }
