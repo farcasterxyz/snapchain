@@ -119,3 +119,12 @@ filetime = "0.2"
 [package.metadata.precommit]
 fmt = "cargo fmt --check --quiet"
 
+
+# Tests sign and verify tens of thousands of messages, which takes most of the time of the slowest
+# ones when these crates are unoptimized.
+[profile.dev.package]
+blake3.opt-level = 3
+curve25519-dalek.opt-level = 3
+ed25519-dalek.opt-level = 3
+sha2.opt-level = 3
+subtle.opt-level = 3
