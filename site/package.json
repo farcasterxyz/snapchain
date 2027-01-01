@@ -19,6 +19,7 @@
   },
   "resolutions": {
     "@hono/node-server": "2.1.6",
+    "css-what": "8.1.0",
     "katex": "0.18.11",
     "toml": "^5.0.1"
   }

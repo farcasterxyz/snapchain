@@ -19,6 +19,9 @@
     "typescript": "5.9.3",
     "ts-node": "10.9.2"
   },
+  "resolutions": {
+    "ws": "8.23.4"
+  },
   "jest": {
     "preset": "ts-jest",
     "testEnvironment": "node",
