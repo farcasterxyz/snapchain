@@ -255,22 +255,96 @@ ensure_grafana() {
       chmod 777 grafana/data
 
       if $COMPOSE_CMD ps 2>&1 >/dev/null; then
-          if $COMPOSE_CMD ps statsd | grep -q "Up"; then
-              $COMPOSE_CMD restart statsd grafana
-          else
-              $COMPOSE_CMD up -d statsd grafana
-          fi
+          # `restart` would keep the published ports the containers were created with, and a plain
+          # `up` would not reload an edited grafana.ini.
+          $COMPOSE_CMD up -d --force-recreate statsd grafana
       else
           echo "❌ Docker is not running or there's another issue with Docker. Please start Docker manually."
           exit 1
       fi
 }
 
+# Print the URL that reaches Grafana from this host
+grafana_url() {
+    local address
+    address=$($COMPOSE_CMD port grafana 3000 2>/dev/null | head -n 1 |
+        sed -e 's/^0\.0\.0\.0:/127.0.0.1:/' -e 's/^\[::\]:/127.0.0.1:/')
+    echo "http://${address:-127.0.0.1:3000}"
+}
+
+# Wait up to 5 minutes for Grafana to be ready
+wait_for_grafana() {
+    local grafana_url=$1
+    local attempt
+
+    echo "Waiting for Grafana to be ready..."
+    for ((attempt = 0; attempt < 150; attempt++)); do
+        if [[ "$(curl -s -o /dev/null -w '%{http_code}' "$grafana_url/api/health")" == "200" ]]; then
+            echo "Grafana is ready."
+            return 0
+        fi
+        sleep 2
+    done
+    echo "❌ Grafana is not responding at $grafana_url."
+    return 1
+}
+
+# Replace Grafana's stock admin:admin login with a generated password and save it to .env. Does
+# nothing if the operator has changed the password or set their own GRAFANA_CREDS.
+replace_default_grafana_login() {
+    local grafana_url=$1
+    local password response
+
+    if key_exists "GRAFANA_CREDS" && ! grep -q '^GRAFANA_CREDS=admin:admin[[:space:]]*$' .env; then
+        return 0
+    fi
+
+    password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+
+    # Write the new .env before changing the password, so a failed write can't lose the login
+    rm -f .env.tmp
+    if ! (umask 077 && { grep -v '^GRAFANA_CREDS=' .env; echo "GRAFANA_CREDS=admin:$password"; } > .env.tmp); then
+        echo "❌ Failed to save a new Grafana login. Keeping the current one."
+        rm -f .env.tmp
+        return 1
+    fi
+
+    response=$(curl -s -o /dev/null -w "%{http_code}" -X "PUT" "$grafana_url/api/user/password" \
+        -u "admin:admin" \
+        -H "Content-Type: application/json" \
+        --data-binary "{\"oldPassword\":\"admin\",\"newPassword\":\"$password\",\"confirmNew\":\"$password\"}")
+
+    if [[ "$response" != "200" ]]; then
+        rm -f .env.tmp
+        # 401 means the operator has already changed the password
+        [[ "$response" == "401" ]] && return 0
+        echo "❌ Failed to replace the default Grafana login (HTTP $response)."
+        return 1
+    fi
+
+    # This script runs as root on Linux, but the operator's own docker compose commands read .env too
+    if [[ "$(uname)" == "Linux" ]]; then
+        chown --reference=. .env.tmp
+    fi
+    mv .env.tmp .env
+
+    echo "✅ Generated a Grafana login. It is saved as GRAFANA_CREDS in $(pwd)/.env."
+}
+
 ## Configure Grafana
 setup_grafana() {
-    local grafana_url="http://127.0.0.1:3000"
+    local grafana_url
     local credentials
     local response dashboard_uid prefs
+
+    # Step 1: Recreate statsd and grafana so they pick up the latest config
+    ensure_grafana
+
+    # Step 2: Wait for Grafana to be ready
+    grafana_url=$(grafana_url)
+    wait_for_grafana "$grafana_url" || return 1
+
+    replace_default_grafana_login "$grafana_url"
 
     if key_exists "GRAFANA_CREDS"; then
         credentials=$(grep "^GRAFANA_CREDS=" .env | awk -F '=' '{printf $2}')
@@ -296,16 +370,6 @@ setup_grafana() {
             response="200"
         fi
     }
-
-    # Step 1: Restart statsd and grafana if they are running, otherwise start them
-    ensure_grafana
-
-    # Step 2: Wait for Grafana to be ready
-    echo "Waiting for Grafana to be ready..."
-    while [[ "$(curl -s -o /dev/null -w ''%{http_code}'' $grafana_url/api/health)" != "200" ]]; do
-        sleep 2;
-    done
-    echo "Grafana is ready."
 
     # Step 3: Add Graphite as a data source using Grafana's API
     add_datasource
@@ -593,7 +657,10 @@ if [ "$1" == "upgrade" ]; then
 
     echo "✅ Upgrade complete."
     echo ""
-    echo "Monitor your node at http://localhost:3000/"
+    echo "Monitor your node at $(grafana_url)/"
+    if key_exists "GRAFANA_CREDS"; then
+        echo "Log in with the GRAFANA_CREDS from $(pwd)/.env"
+    fi
 
     # Sleep for 5 seconds
     sleep 5
@@ -631,6 +698,7 @@ if [ "$1" == "autoupgrade" ]; then
     fetch_latest_docker_compose_and_dashboard
     ensure_grafana
     start_snapchain
+    wait_for_grafana "$(grafana_url)" && replace_default_grafana_login "$(grafana_url)"
     sleep 5
     cleanup
 
