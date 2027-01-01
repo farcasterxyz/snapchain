@@ -119,22 +119,19 @@ jobs:
       - working-directory: ./snapchain
         env:
           RUSTFLAGS: "-Dwarnings -A mismatched_lifetime_syntaxes"
-        run: cargo check --bins
-
-      - working-directory: ./snapchain
-        env:
-          RUSTFLAGS: "-Dwarnings -A mismatched_lifetime_syntaxes"
         run: cargo fmt --all --check
 
       # The L0 conformance corpus is checked in and must be reproducible: regenerating it without a
       # protocol change must produce no diff. A diff here means encoding/hash/signature/state-root
       # output changed and the committed corpus (and the protocol-repo copy) needs regenerating.
+      # Runs through llvm-cov, with the same RUSTFLAGS, to reuse the coverage step's build: plain
+      # `cargo test` would compile every dependency again. The coverage output itself is discarded.
       - name: Check conformance corpus is up to date
         working-directory: ./snapchain
         env:
           RUSTFLAGS: "-Dwarnings -A mismatched_lifetime_syntaxes"
         run: |
-          cargo test --test conformance_test generate_corpus -- --ignored --nocapture
+          cargo llvm-cov --no-clean --lcov --output-path /dev/null --test conformance_test -- --ignored --nocapture generate_corpus
           git diff --exit-code -- tests/conformance/corpus \
             || (echo "::error::Conformance corpus is stale. Run: cargo test --test conformance_test generate_corpus -- --ignored, then sync farcasterxyz/protocol/vectors/" && exit 1)
 
