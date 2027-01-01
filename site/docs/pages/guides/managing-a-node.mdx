@@ -48,7 +48,7 @@ In order:
    - `docker-compose.mainnet.yml`, saved as `docker-compose.yml`
    - `validators.toml`
    - `grafana/grafana-dashboard.json` and `grafana/grafana.ini`
-6. Starts `statsd` and Grafana, adds Graphite as a Grafana data source, and imports the Snapchain dashboard as the home dashboard.
+6. Recreates the `statsd` and Grafana containers, replaces Grafana's default login with a generated one, adds Graphite as a Grafana data source, and imports the Snapchain dashboard as the home dashboard.
 7. Installs the auto-upgrade cron job unless `SKIP_CRONTAB` is set.
 8. Restarts the `snapchain` container. The compose file uses the `farcasterxyz/snapchain:latest` image with `pull_policy: always`, so this pulls the newest release.
 9. Tails the node logs. Press `Ctrl-C` to stop following; the node keeps running.
@@ -69,7 +69,7 @@ The `@latest` git tag is moved to each release commit, so a script upgrade picks
 - **Hour:** picked at random between 00:00 and 06:00 in the host's local timezone when the entry is created.
 - **Log:** `~/snapchain/snapchain-autoupgrade.log`.
 
-`autoupgrade` updates the script, re-fetches the compose and config files, restarts `statsd`, Grafana and the node, and then runs `docker system prune --volumes -f`.
+`autoupgrade` updates the script, re-fetches the compose and config files, recreates `statsd` and Grafana, restarts the node, replaces Grafana's login if it is still `admin` / `admin`, and then runs `docker system prune --volumes -f`.
 
 :::warning
 `docker system prune --volumes -f` applies to the whole Docker host, not just Snapchain. It removes stopped containers, unused networks, dangling images and unused anonymous volumes. If the host runs other Docker workloads, set `SKIP_CRONTAB=true` and upgrade by hand.
@@ -114,7 +114,7 @@ services:
 | `AGREE_NO_REWARDS_FOR_ME` | Must be `true` for any command to run. |
 | `HUB_OPERATOR_FID` | Chooses the auto-upgrade weekday. |
 | `SKIP_CRONTAB` | If present, `upgrade` does not install the auto-upgrade job. |
-| `GRAFANA_CREDS` | `user:password` the script uses to configure Grafana. Defaults to `admin:admin`. |
+| `GRAFANA_CREDS` | `user:password` the script uses to configure Grafana. If it is missing and Grafana still has its default `admin` / `admin` login, the script generates a password, saves it here and makes `.env` readable only by its owner. |
 | `SKIP_SELF_UPGRADE` | If present, the script does not replace itself. Useful when testing local changes to the script. |
 | `STATSD_PUBLISH`, `STATSD_ADMIN_PUBLISH` | Host ports for `statsd` (default `8125` and `8126`). |
 | `MONITORING_BIND` | Host address Grafana and `statsd` bind to. Defaults to `127.0.0.1`. Set to `0.0.0.0` to expose them on all interfaces, and firewall the ports yourself. |
@@ -123,7 +123,7 @@ services:
 ## Monitoring
 
 - **Sync status:** `curl -s localhost:3381/v1/info | jq`. Each shard's `blockDelay` is the number of seconds its newest block is behind the wall clock; a synced node stays in single digits. See the [Info API](/reference/httpapi/info) for every field.
-- **Dashboard:** Grafana runs at [http://localhost:3000](http://localhost:3000) with the default login `admin` / `admin`. It is published on loopback only, so it is not reachable from outside the host unless you set `MONITORING_BIND`. Change the password regardless — anyone with shell access to the node can reach it.
+- **Dashboard:** Grafana runs at [http://localhost:3000](http://localhost:3000). Log in with the `GRAFANA_CREDS` from `.env`; anonymous viewing is off. It is published on loopback only, so to open it from another machine, forward the port with `ssh -L 3000:localhost:3000 <your-node>`.
 - **Logs:** `./snapchain.sh logs`.
 
 ## Ports
