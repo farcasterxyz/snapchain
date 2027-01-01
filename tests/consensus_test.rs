@@ -4,7 +4,6 @@ use informalsystems_malachitebft_metrics::SharedRegistry;
 use libp2p::identity::ed25519::Keypair;
 use libp2p::PeerId;
 use parking_lot::Mutex;
-use serial_test::serial;
 use snapchain::connectors::onchain_events::{Chain, ChainAPI, ChainClients, EnsError};
 use snapchain::consensus::consensus::{SystemMessage, ValidatorSetConfig};
 use snapchain::consensus::proposer::GENESIS_MESSAGE;
@@ -44,7 +43,7 @@ use snapchain::version::version::{EngineVersion, VersionSchedule};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, LazyLock};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Semaphore, SemaphorePermit};
 use tokio::time;
 use tonic::transport::{Channel, Server};
 use tonic::Request;
@@ -66,8 +65,11 @@ fn get_available_port() -> u32 {
     // Cap attempts so the helper fails loudly if the claimed-set ever fills
     // the range, instead of spinning forever.
     const MAX_ATTEMPTS: usize = 1000;
+    const PORT_RANGE: u32 = 10_000;
+    // `CLAIMED_PORTS` does not reach across processes, so each side draws from its own range.
+    let base_port = BASE_PORT_FOR_TEST + if in_own_process() { PORT_RANGE } else { 0 };
     for _ in 0..MAX_ATTEMPTS {
-        let port = BASE_PORT_FOR_TEST + (rand::random::<u32>() % 10_000);
+        let port = base_port + (rand::random::<u32>() % PORT_RANGE);
         if !CLAIMED_PORTS.lock().insert(port) {
             continue;
         }
@@ -89,6 +91,61 @@ fn get_available_port() -> u32 {
         "get_available_port: exhausted {MAX_ATTEMPTS} attempts; {} ports claimed in this process",
         CLAIMED_PORTS.lock().len(),
     );
+}
+
+const DEFAULT_TEST_SLOTS: usize = 4;
+
+/// Limits how many tests in this file run a network at once. Set `CONSENSUS_TEST_SLOTS` to change
+/// the limit.
+static TEST_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| {
+    let slots = match std::env::var("CONSENSUS_TEST_SLOTS") {
+        Ok(value) => value
+            .parse()
+            .ok()
+            .filter(|slots| *slots > 0)
+            .unwrap_or_else(|| {
+                panic!("CONSENSUS_TEST_SLOTS: expected a positive integer, got {value:?}")
+            }),
+        Err(_) => DEFAULT_TEST_SLOTS,
+    };
+    Semaphore::new(slots)
+});
+
+/// Waits for a free slot. Bind the permit before creating a network, so that it is released only
+/// after the network has shut down.
+async fn test_slot() -> SemaphorePermit<'static> {
+    TEST_SLOTS.acquire().await.unwrap()
+}
+
+const OWN_PROCESS_ENV: &str = "CONSENSUS_TEST_OWN_PROCESS";
+
+fn in_own_process() -> bool {
+    std::env::var_os(OWN_PROCESS_ENV).is_some()
+}
+
+/// Runs `test_name` again in a process of its own, for a test that changes process-wide state
+/// other networks would see. Returns `false` in that process, where the caller runs the test
+/// body, and `true` in the original one once the test has passed.
+async fn ran_in_own_process(test_name: &str) -> bool {
+    if in_own_process() {
+        return false;
+    }
+    let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_name, "--nocapture"])
+        .env(OWN_PROCESS_ENV, "1")
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    print!("{stdout}{}", String::from_utf8_lossy(&output.stderr));
+    // A name that matches no test also exits successfully.
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{test_name} failed in its own process: {}",
+        output.status
+    );
+    true
 }
 
 fn make_tmp_path() -> String {
@@ -1997,8 +2054,8 @@ fn assert_blocks_match_across_validators(network: &TestNetwork) {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_basic_consensus() {
+    let _slot = test_slot().await;
     // Useful for debugging
     // let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     // let _ = tracing_subscriber::fmt()
@@ -2025,8 +2082,8 @@ async fn test_basic_consensus() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_live_at_consensus() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2055,8 +2112,8 @@ async fn test_live_at_consensus() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_basic_sync() {
+    let _slot = test_slot().await;
     // Set up shard and validators
     let num_shards = 2;
     let mut network = TestNetwork::create(4, num_shards).await;
@@ -2098,8 +2155,8 @@ async fn test_basic_sync() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_read_node() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2144,8 +2201,8 @@ async fn test_read_node() {
 /// directly-connected mesh peer for the topic — neither guaranteed in
 /// production deployments.
 #[tokio::test]
-#[serial]
 async fn test_read_node_relays_rpc_submission_to_validators() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2236,8 +2293,8 @@ async fn test_read_node_relays_rpc_submission_to_validators() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_cross_shard_interactions() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2309,8 +2366,8 @@ async fn test_cross_shard_interactions() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_decoupling_shard_0_from_other_shards() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2383,8 +2440,8 @@ async fn test_decoupling_shard_0_from_other_shards() {
 }
 
 #[tokio::test]
-#[serial]
 async fn test_cross_shard_communication() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2399,8 +2456,8 @@ async fn test_cross_shard_communication() {
 /// the surviving 3-of-4 supermajority continues consensus, then bring the
 /// validator back from a fresh DB and assert it catches up via consensus sync.
 #[tokio::test]
-#[serial]
 async fn test_validator_crash_and_recovery() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let mut network = TestNetwork::create(4, num_shards).await;
     network.start_validators().await;
@@ -2470,8 +2527,8 @@ async fn test_validator_crash_and_recovery() {
 /// then resume the same validator against the original RocksDBs. Verifies WAL
 /// replay + state recovery — the path production hits on every restart-in-place.
 #[tokio::test]
-#[serial]
 async fn test_warm_restart() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     // 4 validators so that pausing one leaves 3 surviving (75%, comfortably
     // above 2/3). 3-validator network with one paused only has 2/3 *exactly*,
@@ -2531,8 +2588,8 @@ async fn test_warm_restart() {
 /// validator 0, and assert the corresponding `MERGE_MESSAGE` event is delivered
 /// over the wire within budget.
 #[tokio::test]
-#[serial]
 async fn test_subscribe_stream() {
+    let _slot = test_slot().await;
     use futures::StreamExt;
     let num_shards = 1;
     let mut network = TestNetwork::create(2, num_shards).await;
@@ -2587,8 +2644,8 @@ async fn test_subscribe_stream() {
 /// ones must be rejected at the boundary; the valid ones must still land in
 /// blocks; consensus must keep advancing through the spam.
 #[tokio::test]
-#[serial]
 async fn test_mempool_invalid_message_isolation() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -2693,8 +2750,8 @@ async fn test_mempool_invalid_message_isolation() {
 /// defaults `shard_ids: vec![]` to `(1..=num_shards)`, so shard 0 stays on the
 /// genesis set and continues producing blocks while shard 1 rotates.
 #[tokio::test]
-#[serial]
 async fn test_validator_set_rotation() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let rotation_height: u64 = 5;
 
@@ -2770,8 +2827,8 @@ async fn test_validator_set_rotation() {
 /// it with `reqwest`. Exercises the Tokio `TcpListener` path that the in-process
 /// `http_server_test.rs` unit tests skip.
 #[tokio::test]
-#[serial]
 async fn test_http_server_smoke() {
+    let _slot = test_slot().await;
     use snapchain::network::http_server::{
         spawn_http_server, Config as HttpConfig, HubHttpServiceImpl,
     };
@@ -2894,8 +2951,8 @@ async fn test_http_server_smoke() {
 /// 3-of-5 (60%) is *not* a supermajority — Tendermint requires strictly more
 /// than 2/3 of voting power, i.e. at least 4 of 5 here.
 #[tokio::test]
-#[serial]
 async fn test_network_partition() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let mut network = TestNetwork::create(5, num_shards).await;
     network.start_validators().await;
@@ -3085,8 +3142,8 @@ async fn run_gasless_key_consensus_smoke(
 }
 
 #[tokio::test]
-#[serial]
 async fn test_gasless_key_add_propagates_through_consensus_same_shard() {
+    let _slot = test_slot().await;
     // To debug, uncomment:
     // let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
     //     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -3121,8 +3178,8 @@ async fn test_gasless_key_add_propagates_through_consensus_same_shard() {
 // re-running it on every shard would falsely reject the BlockEvent whenever
 // `request_fid` lives on a different user shard than the user's FID.
 #[tokio::test]
-#[serial]
 async fn test_gasless_key_add_propagates_through_consensus_cross_shard() {
+    let _slot = test_slot().await;
     // To debug, uncomment:
     // let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
     //     .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
@@ -3166,8 +3223,8 @@ async fn test_gasless_key_add_propagates_through_consensus_cross_shard() {
 /// have flipped `boot_resub_done` to true, and the cycle must have only
 /// fired once each (not on every reconnect).
 #[tokio::test]
-#[serial]
 async fn test_boot_resub_one_shot_fires_on_direct_peer_connect() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let mut network = TestNetwork::create(2, num_shards).await;
     network.enable_all_to_all_direct_peers();
@@ -3222,8 +3279,8 @@ async fn test_boot_resub_one_shot_fires_on_direct_peer_connect() {
 /// but exercises the direct_peers-driven mesh self-heal code paths instead
 /// of the bootstrap-only path.
 #[tokio::test]
-#[serial]
 async fn test_direct_peers_restart_recovery() {
+    let _slot = test_slot().await;
     let num_shards = 1;
     let mut network = TestNetwork::create(4, num_shards).await;
     network.enable_all_to_all_direct_peers();
@@ -3369,8 +3426,8 @@ async fn gossip_until_rejected_by_every_validator(network: &TestNetwork, forged:
 /// the same when published over mempool gossip, since consensus only checks the
 /// name's format.
 #[tokio::test]
-#[serial]
 async fn test_forged_ens_proof_via_gossip_is_rejected() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -3501,8 +3558,8 @@ fn has_verification(node: &dyn Node, fid: u64, address: &[u8]) -> bool {
 /// signature the contract rejects must not merge via mempool gossip: consensus
 /// accepts any contract signature and leaves the check to admission.
 #[tokio::test]
-#[serial]
 async fn test_forged_contract_verification_via_gossip_is_rejected() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -3628,13 +3685,14 @@ impl Drop for RoguePeer {
     }
 }
 
-/// Holds a devnet engine schedule for the life of the guard. Every test in this file is
-/// `#[serial]`, so no other test's network sees it.
+/// Holds a devnet engine schedule for the life of the guard. The schedule is process-wide, so a
+/// test that uses this must run its body under `ran_in_own_process`.
 struct DevnetSchedule;
 
 impl DevnetSchedule {
     /// V20 until `cutover` (Unix seconds), then V21 and V22 in the same instant, as on testnet.
     fn v20_until(cutover: u64) -> Self {
+        assert!(in_own_process(), "the devnet schedule is process-wide");
         Self::set_cutover(cutover);
         DevnetSchedule
     }
@@ -3774,8 +3832,11 @@ fn cast_chain(message: &proto::Message) -> Option<proto::ChainCast> {
 /// build with the deployed one agrees. After it, those casts and banners commit, a bad `chain` is
 /// refused on every path, and the read node follows every block across the boundary.
 #[tokio::test]
-#[serial]
 async fn test_pro_variants_and_chained_casts_activate_at_the_cutover() {
+    let _slot = test_slot().await;
+    if ran_in_own_process("test_pro_variants_and_chained_casts_activate_at_the_cutover").await {
+        return;
+    }
     let _schedule = DevnetSchedule::v20_until(u64::MAX);
     let num_shards = 2;
     let mut network = TestNetwork::create(4, num_shards).await;
@@ -4000,8 +4061,8 @@ async fn test_pro_variants_and_chained_casts_activate_at_the_cutover() {
 /// them and keep its mempool task, consensus must keep committing, and the read node must keep
 /// following.
 #[tokio::test]
-#[serial]
 async fn test_malformed_mempool_gossip_does_not_stall_the_network() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -4147,8 +4208,8 @@ fn malformed_decided_values(next_height: u64) -> Vec<proto::DecidedValue> {
 /// A peer publishes malformed decided values to a read node. The read node must drop them, raise
 /// no exit error, and keep syncing the real chain.
 #[tokio::test]
-#[serial]
 async fn test_malformed_decided_values_do_not_stall_the_read_node() {
+    let _slot = test_slot().await;
     let num_shards = 2;
     let mut network = TestNetwork::create(3, num_shards).await;
     network.start_validators().await;
@@ -4194,8 +4255,8 @@ async fn test_malformed_decided_values_do_not_stall_the_read_node() {
 /// catches up, a non-validator peer advertising a status ahead of the network must not be sent
 /// any sync requests.
 #[tokio::test]
-#[serial]
 async fn test_validators_do_not_sync_from_non_validators() {
+    let _slot = test_slot().await;
     use informalsystems_malachitebft_network::{
         Event as NetworkEvent, PeerId as MalachitePeerId, PeerIdExt,
     };
