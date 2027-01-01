@@ -290,39 +290,43 @@ wait_for_grafana() {
 }
 
 # Replace Grafana's stock admin:admin login with a generated password and save it to .env. Does
-# nothing if GRAFANA_CREDS is set or the operator has already changed the password.
+# nothing if the operator has changed the password or set their own GRAFANA_CREDS.
 replace_default_grafana_login() {
     local grafana_url=$1
     local password response
 
-    if key_exists "GRAFANA_CREDS"; then
+    if key_exists "GRAFANA_CREDS" && ! grep -q '^GRAFANA_CREDS=admin:admin[[:space:]]*$' .env; then
         return 0
     fi
 
     password=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+
+    # Write the new .env before changing the password, so a failed write can't lose the login
+    rm -f .env.tmp
+    if ! (umask 077 && { grep -v '^GRAFANA_CREDS=' .env; echo "GRAFANA_CREDS=admin:$password"; } > .env.tmp); then
+        echo "❌ Failed to save a new Grafana login. Keeping the current one."
+        rm -f .env.tmp
+        return 1
+    fi
+
     response=$(curl -s -o /dev/null -w "%{http_code}" -X "PUT" "$grafana_url/api/user/password" \
         -u "admin:admin" \
         -H "Content-Type: application/json" \
         --data-binary "{\"oldPassword\":\"admin\",\"newPassword\":\"$password\",\"confirmNew\":\"$password\"}")
 
-    if [[ "$response" == "401" ]]; then
-        return 0
-    elif [[ "$response" != "200" ]]; then
+    if [[ "$response" != "200" ]]; then
+        rm -f .env.tmp
+        # 401 means the operator has already changed the password
+        [[ "$response" == "401" ]] && return 0
         echo "❌ Failed to replace the default Grafana login (HTTP $response)."
         return 1
     fi
 
-    # Start a new line if the last one is unterminated
-    if [[ -n "$(tail -c 1 .env)" ]]; then
-        echo >> .env
-    fi
-    echo "GRAFANA_CREDS=admin:$password" >> .env
-
     # This script runs as root on Linux, but the operator's own docker compose commands read .env too
     if [[ "$(uname)" == "Linux" ]]; then
-        chown --reference=. .env
+        chown --reference=. .env.tmp
     fi
-    chmod 600 .env
+    mv .env.tmp .env
 
     echo "✅ Generated a Grafana login. It is saved as GRAFANA_CREDS in $(pwd)/.env."
 }

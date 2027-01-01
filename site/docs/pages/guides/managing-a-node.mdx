@@ -114,7 +114,7 @@ services:
 | `AGREE_NO_REWARDS_FOR_ME` | Must be `true` for any command to run. |
 | `HUB_OPERATOR_FID` | Chooses the auto-upgrade weekday. |
 | `SKIP_CRONTAB` | If present, `upgrade` does not install the auto-upgrade job. |
-| `GRAFANA_CREDS` | `user:password` the script uses to configure Grafana. If it is missing and Grafana still has its default `admin` / `admin` login, the script generates a password, saves it here and makes `.env` readable only by its owner. |
+| `GRAFANA_CREDS` | `user:password` the script uses to configure Grafana. If it is missing or `admin:admin`, and Grafana still has that default login, the script generates a password, saves it here and makes `.env` readable only by its owner. |
 | `SKIP_SELF_UPGRADE` | If present, the script does not replace itself. Useful when testing local changes to the script. |
 | `STATSD_PUBLISH`, `STATSD_ADMIN_PUBLISH` | Host ports for `statsd` (default `8125` and `8126`). |
 | `MONITORING_BIND` | Host address Grafana and `statsd` bind to. Defaults to `127.0.0.1`. Set to `0.0.0.0` to expose them on all interfaces, and firewall the ports yourself. |

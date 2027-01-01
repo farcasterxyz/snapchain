@@ -17,7 +17,8 @@ REAL_CURL="$(command -v curl)"
 REAL_HOME="$HOME"
 WORK_DIR="$(mktemp -d)"
 RUN_ID="snapchain-grafana-test-$$"
-SCENARIOS="fresh_install autoupgrade_of_exposed_node autoupgrade_keeps_operator_password"
+SCENARIOS="fresh_install autoupgrade_of_exposed_node autoupgrade_replaces_explicit_default_login
+autoupgrade_keeps_operator_password"
 
 cleanup() {
     for scenario in $SCENARIOS; do
@@ -169,6 +170,15 @@ autoupgrade_of_exposed_node() {
     assert_generated_login
     assert_eq "stored metrics survive" "/opt/graphite/storage/marker" \
         "$(docker-compose exec -T statsd ls /opt/graphite/storage/marker 2>&1)"
+}
+
+autoupgrade_replaces_explicit_default_login() {
+    start_exposed_grafana
+    printf '\nGRAFANA_CREDS=admin:admin' >> "$NODE_DIR/.env"
+    run_script autoupgrade
+    assert_locked_down
+    assert_generated_login
+    assert_eq ".env has a single GRAFANA_CREDS" "1" "$(grep -c '^GRAFANA_CREDS=' "$NODE_DIR/.env")"
 }
 
 autoupgrade_keeps_operator_password() {
