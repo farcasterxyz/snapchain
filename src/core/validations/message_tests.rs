@@ -707,6 +707,75 @@ mod tests {
     }
 
     #[test]
+    fn test_gasless_key_deadlines_use_block_time() {
+        use alloy_signer_local::PrivateKeySigner;
+        let now = FarcasterTime::current().to_u64();
+        let expired = (now - 10 * 86_400) as u32;
+        let custody = PrivateKeySigner::random();
+        let app_custody = PrivateKeySigner::random();
+        let key = generate_signer();
+
+        // The message timestamp does not matter, only the block time.
+        let expired_add = messages_factory::keys::create_key_add(
+            1234,
+            &custody,
+            5678,
+            &app_custody,
+            &key,
+            vec![proto::MessageType::CastAdd],
+            86_400,
+            1,
+            expired,
+            Some(expired),
+        );
+        assert_eq!(
+            validate_with_version(&expired_add, EngineVersion::V24),
+            Ok(())
+        );
+        assert_eq!(
+            validate_with_version(&expired_add, EngineVersion::latest()),
+            Err(ValidationError::DeadlineExpired)
+        );
+
+        let expired_remove = messages_factory::keys::create_key_remove_custody(
+            1234,
+            &custody,
+            &generate_signer(),
+            &key.verifying_key().to_bytes(),
+            2,
+            expired,
+            None,
+        );
+        assert_eq!(
+            validate_with_version(&expired_remove, EngineVersion::V24),
+            Ok(())
+        );
+        assert_eq!(
+            validate_with_version(&expired_remove, EngineVersion::latest()),
+            Err(ValidationError::DeadlineExpired)
+        );
+
+        // Live deadlines still pass.
+        let live = (now + 3_600) as u32;
+        let fresh_add = messages_factory::keys::create_key_add(
+            1234,
+            &custody,
+            5678,
+            &app_custody,
+            &key,
+            vec![proto::MessageType::CastAdd],
+            86_400,
+            1,
+            live,
+            None,
+        );
+        assert_eq!(
+            validate_with_version(&fresh_add, EngineVersion::latest()),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn test_username_proof_max_message_size() {
         let long_name = "a".repeat(20000); // Much larger than MAX_DATA_BYTES_FOR_USERNAME_PROOF (16384)
         let proof_message = messages_factory::username_proof::create_username_proof(

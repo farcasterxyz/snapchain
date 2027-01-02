@@ -180,6 +180,8 @@ pub enum ValidationError {
     InvalidTtl(u32),
     #[error("deadline is missing")]
     MissingDeadline,
+    #[error("deadline has expired")]
+    DeadlineExpired,
     #[error("metadata is missing")]
     MissingMetadata,
     #[error("invalid signature type")]
