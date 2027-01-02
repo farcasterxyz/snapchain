@@ -15,7 +15,7 @@ use std::sync::Arc;
 use super::{
     check_and_set_app_nonce, check_and_set_user_nonce, decrement_gasless_key_count,
     delete_gasless_key_owner, delete_gasless_key_record, delete_last_used_at,
-    get_gasless_key_count, get_gasless_key_owner_fid, get_gasless_key_record,
+    get_gasless_key_count, get_gasless_key_owner_fid, get_gasless_key_record, get_user_nonce,
     increment_gasless_key_count, init_last_used_at, put_gasless_key_owner, put_gasless_key_record,
     GaslessKeyRecord, OnchainEventStore,
 };
@@ -275,6 +275,10 @@ pub fn merge_key_add(
 ///   no additional crypto needed here. Replay protection advances the **app** nonce namespace
 ///   for the verified `request_fid` recovered at KEY_ADD time.
 ///
+/// With `allow_used_up_nonce` (`ProtocolFeature::KeyRemoveWithUsedUpNonce`, taken from the
+/// timestamp of the shard-0 block and not from the message) a used-up counter does not block a
+/// removal. See [`custody_remove_reuses_last_nonce`] and [`check_self_revoke_not_stale`].
+///
 /// The inner `body.signature` field is unused for self-revocation — the envelope already
 /// carries an equivalent signature. Keeping the field on the wire preserves a uniform shape
 /// across both modes for client libraries, at no cost here.
@@ -286,6 +290,7 @@ pub fn merge_key_remove(
     onchain_event_store: &OnchainEventStore,
     msg: &proto::Message,
     txn_batch: &mut RocksDbTransactionBatch,
+    allow_used_up_nonce: bool,
 ) -> Result<HubEvent, MessageValidationError> {
     let message_data = msg
         .data
@@ -305,8 +310,15 @@ pub fn merge_key_remove(
     let (record, sig_type) =
         verify_key_remove_authorization(db, onchain_event_store, txn_batch, msg, key_remove_body)?;
     match sig_type {
+        KeyRemoveSignatureType::Custody
+            if allow_used_up_nonce
+                && custody_remove_reuses_last_nonce(db, txn_batch, fid, key_remove_body.nonce)? => {
+        }
         KeyRemoveSignatureType::Custody => {
             check_and_set_user_nonce(db, txn_batch, fid, key_remove_body.nonce)?;
+        }
+        KeyRemoveSignatureType::SelfRevoke if allow_used_up_nonce => {
+            check_self_revoke_not_stale(&record, message_data.timestamp)?;
         }
         KeyRemoveSignatureType::SelfRevoke => {
             check_and_set_app_nonce(db, txn_batch, record.request_fid, key_remove_body.nonce)?;
@@ -333,6 +345,38 @@ pub fn merge_key_remove(
             deleted_messages: record.message.into_iter().collect(),
         }),
     ))
+}
+
+/// True if the FID's user nonce is used up and the removal carries that last nonce. This is safe to
+/// accept without a higher nonce: no KEY_ADD can follow the last nonce, so a removed key cannot
+/// come back and the removal cannot apply twice.
+pub fn custody_remove_reuses_last_nonce(
+    db: &Arc<RocksDB>,
+    txn_batch: &RocksDbTransactionBatch,
+    fid: u64,
+    nonce: u32,
+) -> Result<bool, HubError> {
+    Ok(nonce == u32::MAX && get_user_nonce(db, txn_batch, fid)? == Some(u32::MAX))
+}
+
+/// Replay protection for self-revocation without a counter: the removal must not be older than the
+/// KEY_ADD it removes, so it does not apply to a key that was added again later.
+pub fn check_self_revoke_not_stale(
+    record: &GaslessKeyRecord,
+    timestamp: u32,
+) -> Result<(), HubError> {
+    let added_at = record
+        .message
+        .as_ref()
+        .and_then(|message| message.data.as_ref())
+        .map_or(0, |data| data.timestamp);
+    if timestamp < added_at {
+        return Err(HubError {
+            code: "bad_request.conflict".to_string(),
+            message: "self-revocation is older than the key's KEY_ADD".to_string(),
+        });
+    }
+    Ok(())
 }
 
 fn custody_address_for_fid(

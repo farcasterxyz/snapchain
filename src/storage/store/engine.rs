@@ -646,7 +646,7 @@ impl ShardEngine {
     ) -> Result<MergedReplicatorMessage, EngineError> {
         let (hub_event, fid) = match &trie_message.trie_message {
             Some(TrieMessage::UserMessage(m)) => {
-                let events = self.merge_message(m, txn_batch, channel_messages_enabled)?;
+                let events = self.merge_message(m, txn_batch, channel_messages_enabled, false)?;
                 // This is only expected for deleted
                 if events.len() != 1 {
                     return Err(EngineError::ReplicatorError(format!(
@@ -830,6 +830,12 @@ impl ShardEngine {
                     _ => (None, ReplayMerge::Normal),
                 };
                 let mut channel_messages_enabled = false;
+                // Same block clock that shard 0 used when it merged this KEY_REMOVE.
+                let allow_used_up_nonce = EngineVersion::version_for(
+                    &FarcasterTime::new(block_event.block_timestamp()),
+                    self.network,
+                )
+                .is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce);
                 if let Some(feature) = feature_gate {
                     let block_ts = block_event.block_timestamp();
                     let version =
@@ -855,9 +861,12 @@ impl ShardEngine {
                 }
                 let mut hub_events = match merge_strategy {
                     ReplayMerge::Forced => self.merge_replayed_verification(message, txn_batch)?,
-                    ReplayMerge::Normal => {
-                        self.merge_message(message, txn_batch, channel_messages_enabled)?
-                    }
+                    ReplayMerge::Normal => self.merge_message(
+                        message,
+                        txn_batch,
+                        channel_messages_enabled,
+                        allow_used_up_nonce,
+                    )?,
                 };
                 for event in &hub_events {
                     self.update_trie(trie_ctx, event, txn_batch)?;
@@ -1638,6 +1647,7 @@ impl ShardEngine {
                         msg,
                         txn_batch,
                         version.is_enabled(ProtocolFeature::ChannelMessages),
+                        version.is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce),
                     );
                     match result {
                         Ok(merge_events) => {
@@ -1872,6 +1882,7 @@ impl ShardEngine {
         msg: &proto::Message,
         txn_batch: &mut RocksDbTransactionBatch,
         channel_messages_enabled: bool,
+        allow_used_up_nonce: bool,
     ) -> Result<Vec<proto::HubEvent>, MessageValidationError> {
         let now = std::time::Instant::now();
         let data = msg
@@ -1949,6 +1960,7 @@ impl ShardEngine {
                     &self.stores.onchain_event_store,
                     msg,
                     txn_batch,
+                    allow_used_up_nonce,
                 )?]
             }
             MessageType::ChannelUpdate if channel_messages_enabled => {
@@ -3530,7 +3542,7 @@ mod channel_message_shard_engine_boundary_tests {
             let message =
                 messages_factory::create_message_with_data(1234, message_type, body, None, None);
             let mut txn = RocksDbTransactionBatch::new();
-            let result = engine.merge_message(&message, &mut txn, false);
+            let result = engine.merge_message(&message, &mut txn, false, false);
             assert!(matches!(
                 result,
                 Err(MessageValidationError::InvalidMessageType(value))
