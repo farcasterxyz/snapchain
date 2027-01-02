@@ -2088,7 +2088,7 @@ mod tests {
             None,
         );
         // Cross-author supersede: the moderator's later consensus action replaces the owner's
-        // incumbent target slot even though its embedded timestamp is deliberately older.
+        // incumbent target slot.
         let ban_target = messages_factory::create_message_with_data(
             MODERATOR_FID,
             proto::MessageType::ChannelMember,
@@ -2097,7 +2097,7 @@ mod tests {
                 fid: TARGET_FID,
                 action: proto::ChannelMemberAction::Ban as i32,
             }),
-            Some(timestamp - 1),
+            Some(timestamp + 5),
             None,
         );
         let workload = vec![

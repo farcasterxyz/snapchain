@@ -451,7 +451,8 @@ fn merge_slot<T: ChannelSlotStoreDef + Clone>(
     }
     store_def.validate_slot_message(message)?;
     // CONSENSUS-CRITICAL DEVIATION: unlike data-shard stores, channel slots never compare
-    // embedded timestamps or ts_hash ordering. Shard-0 consensus merge order is the total order;
+    // embedded timestamps or ts_hash ordering. Shard-0 admission has already rejected a message
+    // that is not newer than the incumbent, so shard-0 consensus merge order is the total order;
     // the latest call reaching this function replaces the slot incumbent unconditionally.
     let data = message
         .data
@@ -893,6 +894,15 @@ macro_rules! define_channel_store {
                     },
                     store_opts,
                 )
+            }
+
+            /// The message currently holding `slot_key`, if any.
+            pub fn slot_message(
+                store: &Store<$def>,
+                slot_key: Vec<u8>,
+                maybe_txn: Option<&RocksDbTransactionBatch>,
+            ) -> Result<Option<Message>, HubError> {
+                read_slot(store, slot_key, maybe_txn)
             }
 
             /// The slot cap this store was actually constructed with.
