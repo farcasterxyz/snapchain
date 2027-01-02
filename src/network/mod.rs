@@ -8,6 +8,8 @@ pub mod rpc_extensions;
 pub mod server;
 
 #[cfg(test)]
+mod admin_server_tests;
+#[cfg(test)]
 mod gossip_tests;
 #[cfg(test)]
 mod server_tests;

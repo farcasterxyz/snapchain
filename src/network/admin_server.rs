@@ -206,7 +206,9 @@ impl AdminService for MyAdminService {
         &self,
         request: Request<RetryOnchainEventsRequest>,
     ) -> std::result::Result<Response<Empty>, Status> {
-        info!("Received call to [retry_fname_events] RPC");
+        authenticate_request(&request, &self.allowed_users)?;
+
+        info!("Received call to [retry_onchain_events] RPC");
         match request.into_inner().kind {
             None => {}
             Some(kind) => match kind {
@@ -238,6 +240,8 @@ impl AdminService for MyAdminService {
         &self,
         request: Request<RetryFnameRequest>,
     ) -> std::result::Result<Response<Empty>, Status> {
+        authenticate_request(&request, &self.allowed_users)?;
+
         info!("Received call to [retry_fname_events] RPC");
 
         match request.into_inner().kind {
