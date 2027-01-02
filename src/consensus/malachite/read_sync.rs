@@ -359,6 +359,32 @@ impl ReadSync {
                 // Cancel the timer associated with the request for which we just received a response
                 state.timers.cancel(&Timeout::Request(request_id.clone()));
 
+                // Sync clears the pending request by the height in the response, so only a value for
+                // the requested height completes the request. Anything else counts as a timeout, so
+                // the requested height is asked for again. A response that arrives after its timeout
+                // has no entry here, and its height can already be asked for again.
+                if let Some(InflightRequest {
+                    peer_id: requested_peer,
+                    request,
+                }) = state.inflight.remove(&request_id)
+                {
+                    let matches_request = matches!(
+                        (&request, &response),
+                        (Request::ValueRequest(requested), Response::ValueResponse(received))
+                            if requested.height == received.height
+                    );
+                    if !matches_request {
+                        warn!(%request_id, %peer, "Dropping sync response that does not match its request");
+                        self.process_input(
+                            &myself,
+                            state,
+                            sync::Input::SyncRequestTimedOut(requested_peer, request),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+
                 match response {
                     Response::ValueResponse(value_response) => {
                         // Responses come from arbitrary peers. A malformed one is dropped here but
