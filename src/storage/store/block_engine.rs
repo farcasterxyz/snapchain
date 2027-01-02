@@ -739,6 +739,7 @@ impl BlockEngine {
     fn validate_channel_message(
         &self,
         message_data: &proto::MessageData,
+        message_hash: &Vec<u8>,
         txn_batch: &RocksDbTransactionBatch,
     ) -> Result<ChannelMergeDispatch, MessageValidationError> {
         use proto::message_data::Body;
@@ -841,6 +842,49 @@ impl BlockEngine {
             ChannelAdmissionBody::Pin(_) => ChannelMergeDispatch::Pin,
             ChannelAdmissionBody::Moderate(_) => ChannelMergeDispatch::Moderate,
         };
+
+        // A channel message must be newer than the one that holds its slot, by timestamp and then by
+        // hash. Slots are never deleted, so every message that was replaced stays replaced.
+        let incumbent = match &body {
+            ChannelAdmissionBody::Update(_) => ChannelUpdateStore::slot_message(
+                &self.stores.channel_update_store,
+                ChannelUpdateStore::slot_key(channel_id),
+                Some(txn_batch),
+            ),
+            ChannelAdmissionBody::Member(member) => ChannelMemberStore::slot_message(
+                &self.stores.channel_member_store,
+                ChannelMemberStore::slot_key(channel_id, member.fid)
+                    .map_err(MessageValidationError::HubError)?,
+                Some(txn_batch),
+            ),
+            ChannelAdmissionBody::Pin(_) => ChannelPinStore::slot_message(
+                &self.stores.channel_pin_store,
+                ChannelPinStore::slot_key(channel_id),
+                Some(txn_batch),
+            ),
+            ChannelAdmissionBody::Moderate(moderate) => ChannelModerateStore::slot_message(
+                &self.stores.channel_moderate_store,
+                ChannelModerateStore::slot_key(channel_id, &moderate.cast_hash),
+                Some(txn_batch),
+            ),
+        }
+        .map_err(MessageValidationError::HubError)?;
+        // An exact copy of the current message is left to the merge, which reports a duplicate.
+        let is_stale = match &incumbent {
+            Some(current) => {
+                let current_timestamp = current.data.as_ref().map_or(0, |data| data.timestamp);
+                make_ts_hash(message_data.timestamp, message_hash)
+                    .map_err(MessageValidationError::HubError)?
+                    < make_ts_hash(current_timestamp, &current.hash)
+                        .map_err(MessageValidationError::HubError)?
+            }
+            None => false,
+        };
+        if is_stale {
+            return Err(Self::channel_validation_error(
+                "channel message is not newer than the current one",
+            ));
+        }
 
         match body {
             ChannelAdmissionBody::Update(_) => {
@@ -1034,10 +1078,11 @@ impl BlockEngine {
                 if !version.is_enabled(ProtocolFeature::ChannelMessages) {
                     return Err(MessageValidationError::InvalidMessageType);
                 }
-                // D9: channel slots resolve by shard-0 consensus order, not timestamp LWW.
-                // Embedded timestamps are inert, and these types did not exist before V25, so
-                // the verification activation floor has no channel analogue.
-                channel_dispatch = Some(self.validate_channel_message(message_data, txn_batch)?);
+                // D9: a channel message must be newer than the one that holds its slot. These types
+                // did not exist before V25, so the verification activation floor has no channel
+                // analogue.
+                channel_dispatch =
+                    Some(self.validate_channel_message(message_data, &message.hash, txn_batch)?);
             }
             crate::proto::message_data::Body::LendStorageBody(lend_storage) => {
                 let total_storage_purchased = self
@@ -2698,7 +2743,7 @@ mod channel_message_gate_tests {
             None,
         );
         let error = engine
-            .validate_channel_message(update.data.as_ref().unwrap(), &txn)
+            .validate_channel_message(update.data.as_ref().unwrap(), &update.hash, &txn)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -2720,7 +2765,7 @@ mod channel_message_gate_tests {
             },
         ));
         let error = engine
-            .validate_channel_message(update.data.as_ref().unwrap(), &txn)
+            .validate_channel_message(update.data.as_ref().unwrap(), &update.hash, &txn)
             .unwrap_err();
         assert!(matches!(
             error,

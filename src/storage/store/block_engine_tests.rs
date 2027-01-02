@@ -1149,6 +1149,122 @@ mod tests {
     }
 
     #[test]
+    fn replaced_channel_messages_stay_replaced() {
+        let (mut engine, _tmpdir) = setup();
+        let owner_fid = 61;
+        let target_fid = 70;
+        let owner_address = vec![0x61; 20];
+        let channel_key = "message-order-channel";
+        let channel_id = channel_label(channel_key);
+        register_user(
+            owner_fid,
+            default_signer(),
+            default_custody_address(),
+            1,
+            &mut engine,
+        );
+        commit_event(
+            &mut engine,
+            &events_factory::create_channel_register_event(
+                channel_key,
+                channel_id.clone(),
+                owner_address.clone(),
+                1_000,
+                ChannelRegisterEventType::Register,
+                70,
+                1,
+            ),
+        );
+        let timestamp = messages_factory::farcaster_time();
+        commit_message(
+            &mut engine,
+            &verification_contract_add_for_fid(owner_fid, owner_address, timestamp),
+            Validity::Valid,
+        );
+        let member = |action, timestamp| {
+            channel_member_message(owner_fid, channel_id.clone(), target_fid, action, timestamp)
+        };
+        let state = |engine: &crate::storage::store::block_engine::BlockEngine| {
+            ChannelMemberStore::member_state(
+                &engine.stores().channel_member_store,
+                &channel_id,
+                target_fid,
+                None,
+            )
+            .unwrap()
+        };
+
+        let add = member(ChannelMemberAction::AddModerator, timestamp + 1);
+        let remove = member(ChannelMemberAction::RemoveModerator, timestamp + 2);
+        commit_message(&mut engine, &add, Validity::Valid);
+        commit_message(&mut engine, &remove, Validity::Valid);
+
+        commit_message(&mut engine, &add, Validity::Invalid);
+        assert_eq!(state(&engine), Some(ChannelMemberState::Member));
+
+        let add_again = member(ChannelMemberAction::AddModerator, timestamp + 3);
+        commit_message(&mut engine, &add_again, Validity::Valid);
+        assert_eq!(state(&engine), Some(ChannelMemberState::Moderator));
+
+        // The same rule holds for the other three slots.
+        use crate::proto::message_data::Body;
+        let update = |name: &str| {
+            Body::ChannelUpdateBody(crate::proto::ChannelUpdateBody {
+                channel_id: channel_id.clone(),
+                name: Some(name.to_string()),
+                ..Default::default()
+            })
+        };
+        let pin = |byte| {
+            Body::ChannelPinBody(crate::proto::ChannelPinBody {
+                channel_id: channel_id.clone(),
+                cast_hash: vec![byte; 20],
+            })
+        };
+        let moderate = |action: crate::proto::ChannelModerateAction| {
+            Body::ChannelModerateBody(crate::proto::ChannelModerateBody {
+                channel_id: channel_id.clone(),
+                cast_hash: vec![9; 20],
+                action: action as i32,
+            })
+        };
+        for (message_type, first, second) in [
+            (
+                MessageType::ChannelUpdate,
+                update("first"),
+                update("second"),
+            ),
+            (MessageType::ChannelPin, pin(1), pin(2)),
+            (
+                MessageType::ChannelModerate,
+                moderate(crate::proto::ChannelModerateAction::Hide),
+                moderate(crate::proto::ChannelModerateAction::Unhide),
+            ),
+        ] {
+            let build = |body: &Body, timestamp| {
+                messages_factory::create_message_with_data(
+                    owner_fid,
+                    message_type,
+                    body.clone(),
+                    Some(timestamp),
+                    None,
+                )
+            };
+            let old = build(&first, timestamp + 1);
+            commit_message(&mut engine, &old, Validity::Valid);
+            commit_message(&mut engine, &build(&second, timestamp + 2), Validity::Valid);
+            commit_message(&mut engine, &old, Validity::Invalid);
+
+            // With equal timestamps the higher hash is the newer message.
+            let mut tied = [build(&first, timestamp + 3), build(&second, timestamp + 3)];
+            tied.sort_by(|a, b| a.hash.cmp(&b.hash));
+            commit_message(&mut engine, &tied[0], Validity::Valid);
+            commit_message(&mut engine, &tied[1], Validity::Valid);
+            commit_message(&mut engine, &tied[0], Validity::Invalid);
+        }
+    }
+
+    #[test]
     fn channel_moderator_cap_is_enforced_at_ten_through_the_txn() {
         let (mut engine, _tmpdir) = setup();
         let owner_fid = 61;
