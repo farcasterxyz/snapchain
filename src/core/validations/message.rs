@@ -245,9 +245,15 @@ pub fn validate_message(
         }
         Some(proto::message_data::Body::KeyAddBody(key_add_body)) => {
             key::validate_key_add_body(&key_add_body)?;
+            if version.is_enabled(ProtocolFeature::GaslessKeyDeadlineEnforcement) {
+                key::validate_key_add_deadlines(&key_add_body, block_timestamp.to_u64())?;
+            }
         }
         Some(proto::message_data::Body::KeyRemoveBody(key_remove_body)) => {
             key::validate_key_remove_body(&key_remove_body)?;
+            if version.is_enabled(ProtocolFeature::GaslessKeyDeadlineEnforcement) {
+                key::validate_key_remove_deadline(&key_remove_body, block_timestamp.to_u64())?;
+            }
         }
         // Channel bodies become statelessly admissible only with ChannelMessages. BlockEngine
         // independently retains the consensus-critical width and state-aware authority checks.

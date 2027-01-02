@@ -94,9 +94,10 @@ pub fn merge_key_add(
         }
     };
 
-    // Use the message's own timestamp as the reference for deadline checks. This is
-    // deterministic across nodes (replay-safe) and upstream `validate_message` has already
-    // bounded `message.timestamp` to a reasonable window around current block time.
+    // Use the message's own timestamp as the reference for the metadata deadline here, so a data
+    // shard that replays the message later gets the same answer as shard 0. From
+    // `GaslessKeyDeadlineEnforcement` on, `validate_message` has also compared both deadlines
+    // with the block time on shard 0.
     let current_timestamp = message_data.timestamp as u64;
     let chain_id = ETH_MAINNET_CHAIN_ID;
 

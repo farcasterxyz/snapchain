@@ -443,6 +443,39 @@ pub fn validate_key_remove_body(body: &KeyRemoveBody) -> Result<(), ValidationEr
     Ok(())
 }
 
+/// Deadline checks for KEY_ADD against the block timestamp (farcaster epoch seconds). The
+/// message timestamp is chosen by the submitter, so it cannot be the reference.
+pub fn validate_key_add_deadlines(
+    body: &KeyAddBody,
+    block_timestamp: u64,
+) -> Result<(), ValidationError> {
+    if (body.deadline as u64) < block_timestamp {
+        return Err(ValidationError::DeadlineExpired);
+    }
+    let decoded = SignedKeyRequestMetadata::abi_decode(&body.metadata)
+        .map_err(|_| ValidationError::InvalidSignedKeyRequest)?;
+    let metadata_deadline =
+        u64::try_from(decoded.deadline).map_err(|_| ValidationError::InvalidSignedKeyRequest)?;
+    if metadata_deadline < block_timestamp {
+        return Err(ValidationError::SignedKeyRequestExpired);
+    }
+    Ok(())
+}
+
+/// Deadline check for a custody-signed KEY_REMOVE against the block timestamp (farcaster epoch
+/// seconds). Self-revocation is not checked: its deadline is set by the key that removes itself.
+pub fn validate_key_remove_deadline(
+    body: &KeyRemoveBody,
+    block_timestamp: u64,
+) -> Result<(), ValidationError> {
+    if body.signature_type == KeyRemoveSignatureType::Custody as u32
+        && (body.deadline as u64) < block_timestamp
+    {
+        return Err(ValidationError::DeadlineExpired);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -678,6 +711,65 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, ValidationError::SignedKeyRequestExpired);
+    }
+
+    fn key_add_body_with_deadlines(custody_deadline: u32, metadata_deadline: u64) -> KeyAddBody {
+        let signer = PrivateKeySigner::random();
+        let key = [0x42u8; 32];
+        KeyAddBody {
+            key: key.to_vec(),
+            key_type: KEY_TYPE_ED25519,
+            custody_signature: vec![0u8; 65],
+            deadline: custody_deadline,
+            nonce: 1,
+            metadata: build_signed_metadata(&signer, 5678, &key, metadata_deadline).to_vec(),
+            metadata_type: METADATA_TYPE_SIGNED_KEY_REQUEST,
+            registration_tx_hash: vec![],
+            scopes: vec![MessageType::CastAdd as i32],
+            ttl: 86_400,
+        }
+    }
+
+    #[test]
+    fn key_add_deadlines_checked_against_block_time() {
+        let block_ts = TEST_CURRENT_TS;
+        let live = block_ts + 3_600;
+        let expired = block_ts - 10 * 86_400;
+
+        let ok = key_add_body_with_deadlines(live as u32, live);
+        assert_eq!(validate_key_add_deadlines(&ok, block_ts), Ok(()));
+
+        let custody_expired = key_add_body_with_deadlines(expired as u32, live);
+        assert_eq!(
+            validate_key_add_deadlines(&custody_expired, block_ts),
+            Err(ValidationError::DeadlineExpired)
+        );
+
+        let metadata_expired = key_add_body_with_deadlines(live as u32, expired);
+        assert_eq!(
+            validate_key_add_deadlines(&metadata_expired, block_ts),
+            Err(ValidationError::SignedKeyRequestExpired)
+        );
+    }
+
+    #[test]
+    fn key_remove_deadline_checked_against_block_time() {
+        let block_ts = TEST_CURRENT_TS;
+        let mut body = KeyRemoveBody {
+            key: vec![0xAAu8; 32],
+            signature: vec![0u8; 65],
+            signature_type: KeyRemoveSignatureType::Custody as u32,
+            deadline: (block_ts + 60) as u32,
+            nonce: 2,
+        };
+        assert_eq!(validate_key_remove_deadline(&body, block_ts), Ok(()));
+        body.deadline = (block_ts - 1) as u32;
+        assert_eq!(
+            validate_key_remove_deadline(&body, block_ts),
+            Err(ValidationError::DeadlineExpired)
+        );
+        body.signature_type = KeyRemoveSignatureType::SelfRevoke as u32;
+        assert_eq!(validate_key_remove_deadline(&body, block_ts), Ok(()));
     }
 
     // If the signed key differs from the key embedded in the outer `KeyAddBody`, the recovered

@@ -4919,6 +4919,39 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn test_shard_engine_replays_key_add_after_its_deadline() {
+            // Shard 0 checks the deadline when it admits the message. A data shard can replay the
+            // event at any later time and must reach the same state.
+            let (mut engine, _temp_dir) = test_helper::new_engine().await;
+            let fid_custody = PrivateKeySigner::random();
+            let app_custody = PrivateKeySigner::random();
+            let envelope = generate_signer();
+
+            register_eth(&mut engine, FID_FOR_TEST, &fid_custody, generate_signer()).await;
+            register_eth(&mut engine, REQUEST_FID, &app_custody, generate_signer()).await;
+
+            let key_add = build_key_add(
+                &fid_custody,
+                &app_custody,
+                &envelope,
+                vec![proto::MessageType::CastAdd],
+                3600,
+                1,
+                messages_factory::farcaster_time() - 2_000_000, // deadline 1,000,000 s later
+            );
+            commit_block_events(&mut engine, vec![&create_merge_message_event(key_add, 1)]).await;
+
+            assert!(get_gasless_key_record(
+                &engine.get_stores().db,
+                &RocksDbTransactionBatch::new(),
+                FID_FOR_TEST,
+                &envelope.verifying_key().to_bytes(),
+            )
+            .unwrap()
+            .is_some());
+        }
+
+        #[tokio::test]
         async fn test_shard_engine_skips_pre_feature_block_event_replay() {
             // Rollback safety: a validator running on Mainnet (where V16 / GaslessSigners is
             // not yet active) that receives a BlockEvent wrapping a KEY_ADD must reject the
