@@ -129,6 +129,7 @@ impl RateLimits {
             self.num_shards,
             &self.shard_stores,
             message,
+            network,
         )?;
         if charges_storage_quota(message) && !self.consume_for_fid(message.fid()) {
             return Err(HubError::rate_limited(&format!(
@@ -647,6 +648,7 @@ impl ReadNodeMempool {
             self.num_shards,
             &self.shard_stores,
             message,
+            self.network,
         )
     }
 
@@ -868,6 +870,7 @@ fn verify_signer_on_home_shard(
     num_shards: u32,
     shard_stores: &HashMap<u32, Stores>,
     message: &proto::Message,
+    network: FarcasterNetwork,
 ) -> Result<(), HubError> {
     let shard = message_router.route_fid(message.fid(), num_shards);
     let stores = shard_stores.get(&shard).ok_or_else(|| {
@@ -878,6 +881,7 @@ fn verify_signer_on_home_shard(
         &stores.db,
         &RocksDbTransactionBatch::new(),
         message,
+        network,
     )
     .map_err(|err| HubError::validation_failure(&err.to_string()))
 }

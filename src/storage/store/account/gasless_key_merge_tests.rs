@@ -13,13 +13,15 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::core::validations::error::ValidationError;
-    use crate::proto::{self, message_data::Body, IdRegisterEventType, MessageType};
+    use crate::proto::{
+        self, message_data::Body, FarcasterNetwork, IdRegisterEventType, MessageType,
+    };
     use crate::storage::db::{self, RocksDbTransactionBatch};
     use crate::storage::store::account::{
         check_and_set_app_nonce, get_active_key, get_gasless_key_owner_fid, get_gasless_key_record,
-        get_last_used_at, merge_key_add, put_gasless_key_record, verify_message_signer_at,
-        ActiveKey, GaslessKeyRecord, OnchainEventStore, StoreEventHandler,
-        GASLESS_KEY_ADMISSION_GRACE_SECONDS,
+        get_last_used_at, merge_key_add, merge_key_remove, put_gasless_key_record,
+        verify_message_signer_at, ActiveKey, GaslessKeyRecord, OnchainEventStore,
+        StoreEventHandler, GASLESS_KEY_ADMISSION_GRACE_SECONDS,
     };
     use crate::storage::store::engine::MessageValidationError;
     use crate::utils::factory::{events_factory, messages_factory, signers};
@@ -353,12 +355,13 @@ mod tests {
     const LIVE: u64 = 1_000_000_001;
 
     fn verify(world: &World, msg: &proto::Message) -> Result<(), MessageValidationError> {
-        verify_at(world, msg, LIVE)
+        verify_at(world, msg, FarcasterNetwork::Devnet, LIVE)
     }
 
     fn verify_at(
         world: &World,
         msg: &proto::Message,
+        network: FarcasterNetwork,
         now: u64,
     ) -> Result<(), MessageValidationError> {
         verify_message_signer_at(
@@ -366,6 +369,7 @@ mod tests {
             &world.db,
             &RocksDbTransactionBatch::new(),
             msg,
+            network,
             now,
         )
     }
@@ -613,17 +617,105 @@ mod tests {
         let mut txn = RocksDbTransactionBatch::new();
         check_and_set_app_nonce(&world.db, &mut txn, f.request_fid, 5).unwrap();
         world.db.commit(txn).unwrap();
-        let self_revoke = |nonce| {
-            messages_factory::keys::create_key_remove_self_revoke(
+        // Before `KeyRemoveWithUsedUpNonce`, self-revocation uses the app's counter.
+        let verify_old = |nonce| {
+            let msg = self_revoke(&f, nonce, f.timestamp + 1);
+            verify_at(&world, &msg, FarcasterNetwork::Mainnet, 0)
+        };
+        assert_store_error(verify_old(5), "bad_request.conflict");
+        assert!(verify_old(6).is_ok());
+        assert!(verify(&world, &self_revoke(&f, 5, f.timestamp + 1)).is_ok());
+    }
+
+    fn self_revoke(f: &Fixture, nonce: u32, timestamp: u32) -> proto::Message {
+        messages_factory::keys::create_key_remove_self_revoke(
+            f.fid,
+            &f.envelope_signer,
+            nonce,
+            f.deadline,
+            Some(timestamp),
+        )
+    }
+
+    fn merge_remove(
+        world: &World,
+        msg: &proto::Message,
+        allow_used_up_nonce: bool,
+    ) -> Result<(), MessageValidationError> {
+        let mut txn = RocksDbTransactionBatch::new();
+        merge_key_remove(&world.db, &world.store, msg, &mut txn, allow_used_up_nonce)?;
+        world.db.commit(txn).unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn custody_can_remove_a_key_after_the_last_nonce() {
+        let world = new_world();
+        let mut f = fresh_fixture(7, 99);
+        register_custody(&world, f.fid, &f.fid_custody);
+        register_custody(&world, f.request_fid, &f.app_custody);
+        f.nonce = u32::MAX;
+        commit_merge(&world, &f.build());
+
+        let remove = |nonce| {
+            messages_factory::keys::create_key_remove_custody(
                 f.fid,
+                &f.fid_custody,
                 &f.envelope_signer,
+                &f.envelope_signer_pubkey,
                 nonce,
                 f.deadline,
                 Some(f.timestamp + 1),
             )
         };
-        assert_store_error(verify(&world, &self_revoke(5)), "bad_request.conflict");
-        assert!(verify(&world, &self_revoke(6)).is_ok());
+        let conflict = "bad_request.conflict";
+        assert_store_error(merge_remove(&world, &remove(u32::MAX), false), conflict);
+        // Only the last nonce is accepted again, so an earlier removal cannot be repeated.
+        assert_store_error(merge_remove(&world, &remove(u32::MAX - 1), true), conflict);
+        assert_store_error(verify(&world, &remove(u32::MAX - 1)), conflict);
+
+        verify(&world, &remove(u32::MAX)).unwrap();
+        merge_remove(&world, &remove(u32::MAX), true).unwrap();
+        // The key cannot be added again, so the removal stays final.
+        assert_store_error(verify(&world, &f.build()), conflict);
+    }
+
+    #[test]
+    fn self_revoke_does_not_depend_on_other_users_of_the_app() {
+        for allow_used_up_nonce in [false, true] {
+            let (world, first) = world_with_gasless_key();
+            let mut second = fresh_fixture(8, first.request_fid);
+            second.app_custody = first.app_custody.clone();
+            register_custody(&world, second.fid, &second.fid_custody);
+            commit_merge(&world, &second.build());
+
+            // The first removal uses the old rule, so the app's counter is already used up.
+            let ts = first.timestamp + 1;
+            merge_remove(&world, &self_revoke(&first, u32::MAX, ts), false).unwrap();
+            let result = merge_remove(&world, &self_revoke(&second, 1, ts), allow_used_up_nonce);
+            if allow_used_up_nonce {
+                result.unwrap();
+            } else {
+                assert_store_error(result, "bad_request.conflict");
+            }
+        }
+    }
+
+    #[test]
+    fn old_self_revoke_does_not_remove_a_key_added_again() {
+        let (world, mut f) = world_with_gasless_key();
+        let old_revoke = self_revoke(&f, 1, f.timestamp + 1);
+        merge_remove(&world, &old_revoke, true).unwrap();
+
+        f.nonce += 1;
+        f.timestamp += 2;
+        commit_merge(&world, &f.build());
+        assert_store_error(verify(&world, &old_revoke), "bad_request.conflict");
+        assert_store_error(
+            merge_remove(&world, &old_revoke, true),
+            "bad_request.conflict",
+        );
+        merge_remove(&world, &self_revoke(&f, 1, f.timestamp), true).unwrap();
     }
 
     #[test]
@@ -640,6 +732,7 @@ mod tests {
         assert!(verify_at(
             &world,
             &cast,
+            FarcasterNetwork::Devnet,
             expires_at + GASLESS_KEY_ADMISSION_GRACE_SECONDS
         )
         .is_ok());
@@ -647,6 +740,7 @@ mod tests {
             verify_at(
                 &world,
                 &cast,
+                FarcasterNetwork::Devnet,
                 expires_at + GASLESS_KEY_ADMISSION_GRACE_SECONDS + 1,
             ),
             "bad_request.validation_failure",

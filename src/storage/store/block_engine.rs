@@ -1295,6 +1295,7 @@ impl BlockEngine {
                     &self.stores.onchain_event_store,
                     message,
                     txn_batch,
+                    block_version.is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce),
                 )?])
             }
             MessageType::VerificationAddEthAddress | MessageType::VerificationRemove

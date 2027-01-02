@@ -305,6 +305,7 @@ impl GossipL1GateWorker {
             &stores.db,
             &RocksDbTransactionBatch::new(),
             message,
+            self.network,
         )
         .map_err(|_| Refusal::Rejected("inactive_signer"))?;
 

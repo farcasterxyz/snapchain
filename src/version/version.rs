@@ -75,6 +75,9 @@ pub enum ProtocolFeature {
     // A block emits at most a fixed number of storage-prune events; a fid's remaining
     // over-cap rows are pruned by its later messages.
     BoundedPruneSweep,
+    // A used-up nonce counter does not stop a gasless key from being removed: custody may reuse
+    // the last nonce, and self-revocation does not use the counter that an app's users share.
+    KeyRemoveWithUsedUpNonce,
 }
 
 pub struct VersionSchedule {
@@ -489,6 +492,8 @@ impl EngineVersion {
             // Not coupled to the channel rollout, and must be able to activate before it: V25
             // waits on the mainnet channel registrar.
             ProtocolFeature::BoundedPruneSweep => self >= &EngineVersion::V24,
+            // Changes which blocks are valid. Independent of the channel rollout.
+            ProtocolFeature::KeyRemoveWithUsedUpNonce => self >= &EngineVersion::V25,
         }
     }
 
@@ -1008,6 +1013,12 @@ mod version_test {
             assert!(version_enables(EngineVersion::V23));
             assert!(version_enables(devnet));
         }
+    }
+
+    #[test]
+    fn test_key_remove_with_used_up_nonce_feature_gate() {
+        assert!(!EngineVersion::V24.is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce));
+        assert!(EngineVersion::V25.is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce));
     }
 
     #[test]

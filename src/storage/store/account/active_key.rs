@@ -40,17 +40,18 @@ use std::sync::Arc;
 use tracing::warn;
 
 use super::{
-    check_app_nonce_unused, check_last_used_at_not_expired, check_user_nonce_unused,
-    get_gasless_key_record, verify_key_add_custody, verify_key_remove_authorization,
-    OnchainEventStore,
+    check_app_nonce_unused, check_last_used_at_not_expired, check_self_revoke_not_stale,
+    check_user_nonce_unused, custody_remove_reuses_last_nonce, get_gasless_key_record,
+    verify_key_add_custody, verify_key_remove_authorization, OnchainEventStore,
 };
 use crate::core::util::FarcasterTime;
 use crate::core::validations::error::ValidationError;
 use crate::core::validations::key::KeyRemoveSignatureType;
-use crate::proto::{self, message_data::Body, MessageType};
+use crate::proto::{self, message_data::Body, FarcasterNetwork, MessageType};
 use crate::storage::db::{RocksDB, RocksDbTransactionBatch};
 use crate::storage::store::account::onchain_event_store::OnchainEventStorageError;
 use crate::storage::store::engine::MessageValidationError;
+use crate::version::version::{EngineVersion, ProtocolFeature};
 
 /// Result of resolving `(fid, signer)` against the active-key indexes.
 ///
@@ -168,19 +169,21 @@ pub const GASLESS_KEY_ADMISSION_GRACE_SECONDS: u64 = 60;
 /// Most messages need their signer to be an active key for the FID that admits the message
 /// type, and a gasless key must not be expired. KEY_ADD must be signed by the key it adds and
 /// carry the FID's custody signature; KEY_REMOVE needs the custody signature or a
-/// self-revocation by the key it removes. Both must use an unconsumed nonce. Storage and the
-/// remaining merge rules are still checked by the engine.
+/// self-revocation by the key it removes. Both must pass the same replay check as the merge.
+/// Storage and the remaining merge rules are still checked by the engine.
 pub fn verify_message_signer(
     onchain_event_store: &OnchainEventStore,
     db: &Arc<RocksDB>,
     txn_batch: &RocksDbTransactionBatch,
     message: &proto::Message,
+    network: FarcasterNetwork,
 ) -> Result<(), MessageValidationError> {
     verify_message_signer_at(
         onchain_event_store,
         db,
         txn_batch,
         message,
+        network,
         FarcasterTime::current().to_u64(),
     )
 }
@@ -191,6 +194,7 @@ pub fn verify_message_signer_at(
     db: &Arc<RocksDB>,
     txn_batch: &RocksDbTransactionBatch,
     message: &proto::Message,
+    network: FarcasterNetwork,
     now: u64,
 ) -> Result<(), MessageValidationError> {
     let data = message
@@ -209,9 +213,19 @@ pub fn verify_message_signer_at(
         Some(Body::KeyRemoveBody(body)) => {
             let (record, signature_type) =
                 verify_key_remove_authorization(db, onchain_event_store, txn_batch, message, body)?;
+            let allow_used_up_nonce = EngineVersion::version_for(&FarcasterTime::new(now), network)
+                .is_enabled(ProtocolFeature::KeyRemoveWithUsedUpNonce);
             match signature_type {
+                KeyRemoveSignatureType::Custody
+                    if allow_used_up_nonce
+                        && custody_remove_reuses_last_nonce(
+                            db, txn_batch, data.fid, body.nonce,
+                        )? => {}
                 KeyRemoveSignatureType::Custody => {
                     check_user_nonce_unused(db, txn_batch, data.fid, body.nonce)?
+                }
+                KeyRemoveSignatureType::SelfRevoke if allow_used_up_nonce => {
+                    check_self_revoke_not_stale(&record, data.timestamp)?
                 }
                 KeyRemoveSignatureType::SelfRevoke => {
                     check_app_nonce_unused(db, txn_batch, record.request_fid, body.nonce)?
