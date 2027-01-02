@@ -71,7 +71,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::time::{sleep, timeout};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::metadata::AsciiMetadataValue;
@@ -1540,7 +1540,8 @@ impl HubService for MyHubService {
                     Ok(block_page) => {
                         for block in block_page.blocks {
                             if let Err(_) = server_tx.send(Ok(block)).await {
-                                break;
+                                // The client hung up, so don't read the remaining pages.
+                                return;
                             }
                         }
 
@@ -1803,6 +1804,9 @@ impl HubService for MyHubService {
                     );
                     let mut last_chunk: Option<ShardChunk> = None;
                     loop {
+                        if server_tx.is_closed() {
+                            return;
+                        }
                         let (old_events, chunk) = Self::get_events_from_store(
                             &store,
                             start_id,
@@ -1847,8 +1851,20 @@ impl HubService for MyHubService {
                 tokio::spawn(async move {
                     let filtered_events = inner_events.clone();
                     let mut event_rx = event_tx.subscribe();
+                    // Holding a sender would keep the channel from ever closing.
+                    drop(event_tx);
                     loop {
-                        match event_rx.recv().await {
+                        // Also wait for the client to hang up, since no event may ever match its
+                        // filter.
+                        let received = tokio::select! {
+                            _ = tx.closed() => {
+                                info!("[subscribe] Client hung up on RPC, stopping event stream");
+                                break;
+                            }
+                            received = event_rx.recv() => received,
+                        };
+                        match received {
+                            Err(broadcast::error::RecvError::Closed) => break,
                             Ok(hub_event) => {
                                 if filtered_events.contains(&hub_event.r#type) {
                                     let hub_event =
