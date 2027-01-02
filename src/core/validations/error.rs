@@ -74,6 +74,8 @@ pub enum ValidationError {
     InvalidEmbedsAndStringEmbeds,
     #[error("fid is missing")]
     FidIsMissing,
+    #[error("fid must fit in 32 bits")]
+    FidOutOfRange,
     #[error("fname is missing")]
     FnameIsMissing,
     #[error("hash is missing")]

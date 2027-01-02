@@ -1,6 +1,6 @@
 use crate::core::util::FarcasterTime;
 use crate::core::validations::error::ValidationError;
-use crate::core::validations::validate_cast_id;
+use crate::core::validations::{validate_cast_id, validate_fids_fit_storage_keys};
 use crate::proto::{
     self, FarcasterNetwork, FrameActionBody, MessageType, StorageUnitType, UserDataBody,
     UserDataType, UserNameType,
@@ -163,6 +163,14 @@ pub fn validate_message(
     if current_network == FarcasterNetwork::Mainnet {
         if network != FarcasterNetwork::Mainnet {
             return Err(ValidationError::InvalidNetwork);
+        }
+    }
+
+    if version.is_enabled(ProtocolFeature::RejectOversizedFids) {
+        validate_fids_fit_storage_keys(&message_data)?;
+        // The merge reads `data`, which a block can carry next to different `data_bytes`.
+        if let Some(data) = &message.data {
+            validate_fids_fit_storage_keys(data)?;
         }
     }
 

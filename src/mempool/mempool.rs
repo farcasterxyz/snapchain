@@ -122,6 +122,7 @@ impl RateLimits {
         message: &proto::Message,
         network: FarcasterNetwork,
     ) -> Result<(), HubError> {
+        check_fids_fit_storage_keys(message)?;
         validate_gossiped_message(message, network)
             .map_err(|err| HubError::validation_failure(&err.to_string()))?;
         verify_signer_on_home_shard(
@@ -907,6 +908,14 @@ pub fn validate_gossiped_message(
     )
 }
 
+/// RPC and gossip both rebuild `data` from the signed `data_bytes` before admission.
+fn check_fids_fit_storage_keys(message: &proto::Message) -> Result<(), HubError> {
+    message.data.as_ref().map_or(Ok(()), |data| {
+        validations::validate_fids_fit_storage_keys(data)
+            .map_err(|err| HubError::validation_failure(&err.to_string()))
+    })
+}
+
 /// True iff the message body is a `KeyAddBody`. Defensive to missing `data` — a malformed
 /// message without `data` cannot be a KEY_ADD and therefore shouldn't trip the KEY_ADD limiter;
 /// it will fail later validation on its own.
@@ -1172,6 +1181,11 @@ impl Mempool {
         message: &MempoolMessage,
         admission_source: Option<&MempoolSource>,
     ) -> Result<(), HubError> {
+        // Not versioned: this only decides what this node pools and proposes.
+        if let MempoolMessage::UserMessage(user_msg) = message {
+            check_fids_fit_storage_keys(user_msg)?;
+        }
+
         // Pre-feature admission gate for KEY_ADD / KEY_REMOVE. Provisional until
         // NEYN-10619 consolidates feature-gating into a single validate_user_message
         // hook at mempool admission.
