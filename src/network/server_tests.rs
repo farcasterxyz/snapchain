@@ -373,12 +373,17 @@ mod tests {
         });
     }
 
+    // Event ids encode the block number. This is the first id of block 1, the block used below.
+    fn first_event_id() -> u64 {
+        HubEventIdGenerator::make_event_id_for_block_number(1)
+    }
+
     async fn send_events(events_tx: broadcast::Sender<HubEvent>, num_events: u64) {
         for i in 0..num_events {
             events_tx
                 .send(HubEvent {
                     r#type: HubEventType::MergeMessage as i32,
-                    id: i,
+                    id: first_event_id() + i,
                     body: None,
                     block_number: 1,
                     shard_index: 1,
@@ -395,7 +400,7 @@ mod tests {
                 &mut txn,
                 &HubEvent {
                     r#type: HubEventType::MergeMessage as i32,
-                    id: i,
+                    id: first_event_id() + i,
                     body: None,
                     block_number: 1,
                     shard_index: 1,
@@ -5176,8 +5181,58 @@ mod tests {
         )
         .await;
 
-        let _ = shard1_subscriber.await;
-        let _ = shard2_subscriber.await;
+        shard1_subscriber.await.unwrap();
+        shard2_subscriber.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_stops_when_client_hangs_up() {
+        let (_stores, senders, _engines, _block_engine, service, _shard_rx, _block_rx) =
+            make_server(None, None).await;
+        let events_tx = &senders.get(&1u32).unwrap().events_tx;
+        let receivers_before = events_tx.receiver_count();
+        let wait_for_receivers = async |expected: usize| {
+            timeout(Duration::from_secs(5), async {
+                while events_tx.receiver_count() != expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("unexpected number of event receivers")
+        };
+
+        // No event matches this filter, so nothing is ever sent to the client
+        let response = service
+            .subscribe(Request::new(SubscribeRequest {
+                event_types: vec![],
+                from_id: None,
+                shard_index: Some(1),
+            }))
+            .await
+            .unwrap();
+        wait_for_receivers(receivers_before + 1).await;
+
+        drop(response);
+        wait_for_receivers(receivers_before).await;
+    }
+
+    #[tokio::test]
+    async fn test_subscribe_ends_when_event_channel_closes() {
+        let (_stores, senders, engines, block_engine, service, _shard_rx, _block_rx) =
+            make_server(None, None).await;
+        let mut response = service
+            .subscribe(Request::new(SubscribeRequest {
+                event_types: vec![HubEventType::MergeMessage as i32],
+                from_id: None,
+                shard_index: Some(1),
+            }))
+            .await
+            .unwrap();
+
+        // Drop every sender outside the subscription
+        drop((service, senders, engines, block_engine));
+        let end = timeout(Duration::from_secs(5), response.get_mut().next()).await;
+        assert!(matches!(end, Ok(None)));
     }
 
     #[tokio::test]
@@ -5234,8 +5289,8 @@ mod tests {
         .await;
         send_events(senders.get(&2u32).unwrap().events_tx.clone(), 0).await;
 
-        let _ = shard1_subscriber.await;
-        let _ = shard2_subscriber.await;
+        shard1_subscriber.await.unwrap();
+        shard2_subscriber.await.unwrap();
     }
 
     #[tokio::test]
@@ -5415,9 +5470,9 @@ mod tests {
 
         // Test with start_id and stop_id with reverse pagination, on shard 1
         let request = Request::new(proto::EventsRequest {
-            start_id: 2,
+            start_id: first_event_id() + 2,
             shard_index: Some(1),
-            stop_id: Some(8),
+            stop_id: Some(first_event_id() + 8),
             page_size: Some(7),
             page_token: None,
             reverse: Some(true),
@@ -5425,8 +5480,8 @@ mod tests {
         let response = service.get_events(request).await.unwrap();
         let events = response.get_ref().events.clone();
         assert_eq!(events.len(), 6);
-        assert_eq!(events[0].id, 7);
-        assert_eq!(events[events.len() - 1].id, 2);
+        assert_eq!(events[0].id, first_event_id() + 7);
+        assert_eq!(events[events.len() - 1].id, first_event_id() + 2);
         assert!(events[0].shard_index > 0);
     }
 
