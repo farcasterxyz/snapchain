@@ -437,10 +437,9 @@ impl NodeRegistry {
 ///   2. a URL derived from the observed (live-connection) multiaddr, if public.
 ///
 /// The node's `announce_rpc_address` is intentionally NOT consulted: that field
-/// is canonically the gRPC/RPC address (its name, its auto-detected default of
-/// `DEFAULT_RPC_PORT`, and `peer_discovery`'s use of it all agree), so it is not
-/// a valid source for an HTTP `/v1/info` URL. The known-node table is where a
-/// node's real public HTTP URL belongs.
+/// is canonically the gRPC/RPC address (its name and its auto-detected default of
+/// `DEFAULT_RPC_PORT` agree), so it is not a valid source for an HTTP `/v1/info`
+/// URL. The known-node table is where a node's real public HTTP URL belongs.
 pub fn resolve_http_api_url(
     known: Option<&KnownNode>,
     observed_address: &str,

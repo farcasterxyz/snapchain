@@ -12,9 +12,6 @@ pub enum BootstrapError {
     #[error("Failed to connect to peer: {0}")]
     PeerConnectionError(String),
 
-    #[error("Failed to initialize gossip: {0}")]
-    GossipInitError(String),
-
     #[error("Failed to fetch snapshot metadata: {0}")]
     MetadataFetchError(String),
 

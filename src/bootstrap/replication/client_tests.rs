@@ -9,6 +9,7 @@ mod tests {
         },
         cfg::Config,
         network::{
+            gossip,
             http_server_tests::tests::MockHubService,
             replication::{replicator, ReplicationServer},
         },
@@ -59,6 +60,8 @@ mod tests {
         request_counts: Arc<Mutex<HashMap<String, u32>>>,
         // Error rate for simulating failures (0.0 to 1.0)
         error_rate: f64,
+        // Time to wait before answering each transactions request
+        response_delay: Duration,
     }
 
     #[tonic::async_trait]
@@ -98,6 +101,8 @@ mod tests {
             &self,
             request: Request<proto::GetShardTransactionsRequest>,
         ) -> Result<Response<GetShardTransactionsResponse>, Status> {
+            tokio::time::sleep(self.response_delay).await;
+
             if self.error_rate > 0.0 && rand::random::<f64>() < self.error_rate {
                 return Err(Status::internal("Simulated error"));
             }
@@ -1057,6 +1062,86 @@ mod tests {
         for shutdown_tx in shutdown_txs {
             let _ = shutdown_tx.send(());
         }
+    }
+
+    #[tokio::test]
+    async fn test_replication_only_uses_configured_peers() {
+        let (tmp_dir, source_engine, replication_server, _signer, _fid, _fid2) =
+            setup_source_engine_with_test_data().await;
+        let height = source_engine.get_confirmed_height().block_number;
+        let shard_id = source_engine.shard_id();
+        let (vts_data, snapshot_metadata) =
+            fetch_transactions(&replication_server, shard_id, height)
+                .await
+                .unwrap();
+
+        // Two servers offer the same snapshot. Only the first one is configured as a source.
+        let mut servers = vec![];
+        for _ in 0..2 {
+            let mock_service = MockReplicationService {
+                // Slow enough that an announced peer is heard before the bootstrap finishes
+                response_delay: Duration::from_millis(40),
+                ..Default::default()
+            };
+            mock_service
+                .metadata_responses
+                .lock()
+                .unwrap()
+                .insert(shard_id, Ok(snapshot_metadata.clone()));
+            for vts in 0..256 {
+                let (trie_messages, fid_account_roots) =
+                    vts_data.get(&vts).cloned().unwrap_or_default();
+                mock_service.transactions_responses.lock().unwrap().insert(
+                    (shard_id, height, vts, None),
+                    Ok(GetShardTransactionsResponse {
+                        trie_messages,
+                        fid_account_roots,
+                        next_page_token: None,
+                    }),
+                );
+            }
+            let request_counts = mock_service.request_counts.clone();
+            let (addr, shutdown_tx) = spawn_mock_server(mock_service).await;
+            servers.push((format!("http://{}", addr), request_counts, shutdown_tx));
+        }
+
+        // The second server is announced by a gossip node that the bootstrapping node connects to
+        let port = std::net::UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gossip_addr = format!("/ip4/127.0.0.1/udp/{port}/quic-v1");
+        let gossip_config = gossip::Config::new(gossip_addr.clone(), "".to_string())
+            .with_announce_rpc_address(servers[1].0.clone())
+            .with_contact_info_interval(Duration::from_millis(100));
+        let mut announcer = gossip::SnapchainGossip::create(
+            libp2p::identity::ed25519::Keypair::generate(),
+            &gossip_config,
+            None,
+            true,
+            proto::FarcasterNetwork::Devnet,
+            statsd_client(),
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move { announcer.start().await });
+
+        let mut config = Config::default();
+        config.rocksdb_dir = format!("{}/dest_configured", tmp_dir.path().to_str().unwrap());
+        config.consensus.shard_ids = vec![shard_id];
+        config.fc_network = source_engine.network.clone();
+        config.snapshot.replication_peers = vec![servers[0].0.clone()];
+        config.gossip =
+            gossip::Config::new("/ip4/127.0.0.1/udp/0/quic-v1".to_string(), gossip_addr);
+
+        let result = ReplicatorBootstrap::new(statsd_client(), &config)
+            .bootstrap_using_replication()
+            .await;
+        assert!(matches!(result, Ok(WorkUnitResponse::Finished)));
+
+        assert!(!servers[0].1.lock().unwrap().is_empty());
+        assert!(servers[1].1.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
