@@ -1172,6 +1172,14 @@ impl Mempool {
         message: &MempoolMessage,
         admission_source: Option<&MempoolSource>,
     ) -> Result<(), HubError> {
+        // Not versioned: this only decides what this node pools and proposes.
+        if let MempoolMessage::UserMessage(user_msg) = message {
+            if let Some(data) = &user_msg.data {
+                validations::message::validate_body_matches_type(data)
+                    .map_err(|err| HubError::validation_failure(&err.to_string()))?;
+            }
+        }
+
         // Pre-feature admission gate for KEY_ADD / KEY_REMOVE. Provisional until
         // NEYN-10619 consolidates feature-gating into a single validate_user_message
         // hook at mempool admission.

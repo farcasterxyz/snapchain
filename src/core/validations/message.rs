@@ -45,6 +45,50 @@ pub fn validate_message_type(message_type: i32) -> Result<(), ValidationError> {
         .map_or_else(|_| Err(ValidationError::InvalidMessageType), |_| Ok(()))
 }
 
+/// The body must be the one that the message type names. Stores and scope checks read the type,
+/// while body validation reads the body, so both must describe the same operation.
+pub fn validate_body_matches_type(data: &proto::MessageData) -> Result<(), ValidationError> {
+    use proto::message_data::Body;
+
+    let message_type =
+        MessageType::try_from(data.r#type).map_err(|_| ValidationError::InvalidMessageType)?;
+    let matches = match message_type {
+        MessageType::None => false,
+        MessageType::CastAdd => matches!(data.body, Some(Body::CastAddBody(_))),
+        MessageType::CastRemove => matches!(data.body, Some(Body::CastRemoveBody(_))),
+        MessageType::ReactionAdd | MessageType::ReactionRemove => {
+            matches!(data.body, Some(Body::ReactionBody(_)))
+        }
+        MessageType::LinkAdd | MessageType::LinkRemove => {
+            matches!(data.body, Some(Body::LinkBody(_)))
+        }
+        MessageType::LinkCompactState => {
+            matches!(data.body, Some(Body::LinkCompactStateBody(_)))
+        }
+        MessageType::VerificationAddEthAddress => {
+            matches!(data.body, Some(Body::VerificationAddAddressBody(_)))
+        }
+        MessageType::VerificationRemove => {
+            matches!(data.body, Some(Body::VerificationRemoveBody(_)))
+        }
+        MessageType::UserDataAdd => matches!(data.body, Some(Body::UserDataBody(_))),
+        MessageType::UsernameProof => matches!(data.body, Some(Body::UsernameProofBody(_))),
+        MessageType::FrameAction => matches!(data.body, Some(Body::FrameActionBody(_))),
+        MessageType::LendStorage => matches!(data.body, Some(Body::LendStorageBody(_))),
+        MessageType::KeyAdd => matches!(data.body, Some(Body::KeyAddBody(_))),
+        MessageType::KeyRemove => matches!(data.body, Some(Body::KeyRemoveBody(_))),
+        MessageType::ChannelUpdate => matches!(data.body, Some(Body::ChannelUpdateBody(_))),
+        MessageType::ChannelMember => matches!(data.body, Some(Body::ChannelMemberBody(_))),
+        MessageType::ChannelPin => matches!(data.body, Some(Body::ChannelPinBody(_))),
+        MessageType::ChannelModerate => matches!(data.body, Some(Body::ChannelModerateBody(_))),
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidMessageType)
+    }
+}
+
 fn validate_bytes_as_string(
     byte_array: &Vec<u8>,
     max_length: u64,
@@ -163,6 +207,14 @@ pub fn validate_message(
     if current_network == FarcasterNetwork::Mainnet {
         if network != FarcasterNetwork::Mainnet {
             return Err(ValidationError::InvalidNetwork);
+        }
+    }
+
+    if version.is_enabled(ProtocolFeature::MessageTypeMatchesBody) {
+        validate_body_matches_type(&message_data)?;
+        // The merge reads `data`, which a block can carry next to different `data_bytes`.
+        if let Some(data) = &message.data {
+            validate_body_matches_type(data)?;
         }
     }
 
