@@ -691,6 +691,76 @@ mod tests {
     }
 
     #[test]
+    fn test_rejects_fids_that_do_not_fit_storage_keys() {
+        let oversized = (1u64 << 32) + 1234;
+        let max = u32::MAX as u64;
+        let cast = |fid, parent: Option<u64>, mentions: Vec<u64>| {
+            let parent = parent.map(|fid| {
+                proto::cast_add_body::Parent::ParentCastId(CastId {
+                    fid,
+                    hash: vec![1; 20],
+                })
+            });
+            messages_factory::casts::create_cast_add_rich(
+                fid,
+                "",
+                None,
+                vec![],
+                parent,
+                mentions,
+                None,
+                None,
+            )
+        };
+        let lend = |from, to| {
+            create_storage_lend(
+                from,
+                to,
+                1,
+                proto::StorageUnitType::UnitType2025,
+                None,
+                None,
+            )
+        };
+        let data_fid = |msg: proto::Message| {
+            crate::core::validations::validate_fids_fit_storage_keys(msg.data.as_ref().unwrap())
+        };
+
+        for msg in [
+            cast(oversized, None, vec![]),
+            cast(1234, Some(oversized), vec![]),
+            cast(1234, None, vec![5, oversized]),
+            cast(max + 1, None, vec![]),
+            lend(oversized, 5678),
+            lend(1234, oversized),
+            create_link_compact_state(1234, "follow", vec![5, oversized], None, None),
+        ] {
+            assert_eq!(data_fid(msg), Err(ValidationError::FidOutOfRange));
+        }
+        for msg in [cast(max, Some(max), vec![max]), lend(max, max)] {
+            assert_eq!(data_fid(msg), Ok(()));
+        }
+
+        // Blocks from before the activation must keep replaying
+        let msg = lend(1234, oversized);
+        assert_eq!(validate_with_version(&msg, EngineVersion::V24), Ok(()));
+        assert_eq!(
+            validate_with_version(&msg, EngineVersion::V25),
+            Err(ValidationError::FidOutOfRange)
+        );
+
+        // `data` that disagrees with the signed `data_bytes`
+        let mut msg = lend(1234, 5678);
+        msg.data_bytes = Some(msg.data.as_ref().unwrap().encode_to_vec());
+        assert_eq!(validate_with_version(&msg, EngineVersion::V25), Ok(()));
+        msg.data.as_mut().unwrap().fid = oversized;
+        assert_eq!(
+            validate_with_version(&msg, EngineVersion::V25),
+            Err(ValidationError::FidOutOfRange)
+        );
+    }
+
+    #[test]
     fn test_storage_lend_timestamp_too_far_in_past() {
         let current_time = FarcasterTime::current();
 

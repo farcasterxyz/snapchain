@@ -75,6 +75,8 @@ pub enum ProtocolFeature {
     // A block emits at most a fixed number of storage-prune events; a fid's remaining
     // over-cap rows are pruned by its later messages.
     BoundedPruneSweep,
+    // A message is invalid if a fid in it does not fit in the 32 bits a storage key keeps.
+    RejectOversizedFids,
 }
 
 pub struct VersionSchedule {
@@ -489,6 +491,9 @@ impl EngineVersion {
             // Not coupled to the channel rollout, and must be able to activate before it: V25
             // waits on the mainnet channel registrar.
             ProtocolFeature::BoundedPruneSweep => self >= &EngineVersion::V24,
+            // Changes which blocks are valid. Independent of the channel rollout. The mempool
+            // refuses these messages at every version.
+            ProtocolFeature::RejectOversizedFids => self >= &EngineVersion::V25,
         }
     }
 
@@ -1008,6 +1013,12 @@ mod version_test {
             assert!(version_enables(EngineVersion::V23));
             assert!(version_enables(devnet));
         }
+    }
+
+    #[test]
+    fn test_reject_oversized_fids_feature_gate() {
+        assert!(!EngineVersion::V24.is_enabled(ProtocolFeature::RejectOversizedFids));
+        assert!(EngineVersion::V25.is_enabled(ProtocolFeature::RejectOversizedFids));
     }
 
     #[test]

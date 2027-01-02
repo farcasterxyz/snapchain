@@ -1588,6 +1588,74 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn test_oversized_fids_are_not_pooled() {
+        let (
+            mut engines,
+            _,
+            _,
+            mut mempool,
+            mempool_tx,
+            messages_request_tx,
+            _shard_decision_tx,
+            _block_decision_tx,
+            _,
+        ) = setup(None, false, 1).await;
+        test_helper::register_user(
+            1234,
+            default_signer(),
+            default_custody_address(),
+            engines.get_mut(&1).unwrap(),
+        )
+        .await;
+        tokio::spawn(async move {
+            mempool.run().await;
+        });
+
+        let oversized_fid = (1u64 << 32) + 1234;
+        let cast = create_cast_add(oversized_fid, "oversized fid", None, None);
+        for source in [MempoolSource::RPC, MempoolSource::Gossip] {
+            let error = add_message_with_timeout(
+                &mempool_tx,
+                MempoolMessage::UserMessage(cast.clone()),
+                source,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "bad_request.validation_failure");
+            assert!(error.message.contains("fid must fit in 32 bits"));
+        }
+        pull_message(&messages_request_tx, 1, None).await;
+
+        // Storage lends go to shard 0
+        for (from, to) in [(oversized_fid, 5678), (1234, oversized_fid)] {
+            let lend = create_storage_lend(from, to, 1, StorageUnitType::UnitType2025, None, None);
+            let error = add_message_with_timeout(
+                &mempool_tx,
+                MempoolMessage::UserMessage(lend),
+                MempoolSource::RPC,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.message.contains("fid must fit in 32 bits"));
+        }
+        pull_message(&messages_request_tx, 0, None).await;
+    }
+
+    #[tokio::test]
+    async fn test_rpc_precheck_refuses_oversized_fids() {
+        let (mut engines, _, _, mut mempool, _, _, _, _, _) = setup(None, true, 1).await;
+        let f = register_with_gasless_key(engines.get_mut(&1).unwrap(), 1234).await;
+        let rate_limits = mempool.rate_limits_for_rpc().unwrap();
+
+        // V24 schedule: the refusal does not wait for the protocol feature.
+        let cast = create_cast_add((1u64 << 32) + f.fid, "oversized fid", None, None);
+        let error = rate_limits
+            .charge_rpc_message(&cast, FarcasterNetwork::Mainnet)
+            .unwrap_err();
+        assert!(error.message.contains("fid must fit in 32 bits"));
+    }
+
     async fn add_message_with_timeout(
         mempool_tx: &mpsc::Sender<MempoolRequest>,
         message: MempoolMessage,
