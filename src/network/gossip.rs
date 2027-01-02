@@ -1886,13 +1886,14 @@ pub(crate) fn submit_gossiped_mempool_message(
     Ok(answer_rx)
 }
 
-/// gossipsub's id for `message`. Mempool and contact-info messages are content-addressed so the
-/// same message from different publishers is seen once. The topic is part of the id: a copy of
-/// a mempool message sent on another topic is rejected, and without the topic its id would put
-/// the genuine copy in gossipsub's duplicate cache before it is validated.
+/// gossipsub's id for `message`. Mempool messages are content-addressed so the same message from
+/// different publishers is seen once. The topic is part of the id: a copy of a mempool message
+/// sent on another topic is rejected, and without the topic its id would put the genuine copy in
+/// gossipsub's duplicate cache before it is validated. Contact info is valid only from its author,
+/// so its id includes the publisher: a rejected copy must not hide the genuine message.
 pub(crate) fn gossip_message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
     match message.topic.as_str() {
-        MEMPOOL_TOPIC | CONTACT_INFO => {
+        MEMPOOL_TOPIC => {
             let mut s = DefaultHasher::new();
             message.topic.as_str().hash(&mut s);
             message.data.hash(&mut s);

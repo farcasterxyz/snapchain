@@ -1399,6 +1399,23 @@ fn test_message_ids_are_unique_per_topic() {
     );
 }
 
+/// Contact info copied by another publisher is rejected, so it must not share an id with the
+/// author's own message.
+#[test]
+fn test_contact_info_ids_are_unique_per_publisher() {
+    let published_by = |source: libp2p::PeerId| libp2p::gossipsub::Message {
+        source: Some(source),
+        data: vec![1, 2, 3],
+        sequence_number: Some(1),
+        topic: libp2p::gossipsub::IdentTopic::new(CONTACT_INFO).hash(),
+    };
+
+    assert_ne!(
+        gossip_message_id(&published_by(libp2p::PeerId::random())),
+        gossip_message_id(&published_by(libp2p::PeerId::random()))
+    );
+}
+
 /// A consensus proposal or vote reaches consensus only when its gossip author is the validator
 /// it names, and it is attributed to that author.
 #[tokio::test]
