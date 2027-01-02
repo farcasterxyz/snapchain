@@ -555,7 +555,9 @@ mod tests {
                 EngineVersion::V25,
                 &mut RocksDbTransactionBatch::new(),
             ),
-            Err(MessageValidationError::InvalidMessageType)
+            Err(MessageValidationError::MessageValidationError(
+                ValidationError::InvalidMessageType
+            ))
         ));
 
         let wrong_channel_width = messages_factory::create_message_with_data(
@@ -2456,8 +2458,8 @@ mod tests {
         );
     }
 
-    /// A message's `r#type` and its body are independent on the wire, and nothing in
-    /// `validate_message` requires them to agree. `route_message` and the merge arm dispatch on
+    /// A message's `r#type` and its body are independent on the wire, and `validate_message`
+    /// requires them to agree only from `MessageTypeMatchesBody` on. `route_message` and the merge arm dispatch on
     /// `r#type`, while the validation arm matches on the body -- so a KEY_ADD-typed message
     /// carrying a verification body routes to shard 0 and reaches the verification validation arm.
     /// Admitting it would let `submit_message` accept and gossip a message shard 0 can never merge
@@ -2506,7 +2508,9 @@ mod tests {
                         EngineVersion::V25,
                         &mut RocksDbTransactionBatch::new(),
                     ),
-                    Err(MessageValidationError::InvalidMessageType)
+                    Err(MessageValidationError::MessageValidationError(
+                        ValidationError::InvalidMessageType
+                    ))
                 ),
                 "{spoofed_type:?}-typed message with a verification body must be rejected"
             );

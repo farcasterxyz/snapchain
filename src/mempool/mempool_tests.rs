@@ -1588,6 +1588,54 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn test_message_type_that_does_not_match_body_is_not_pooled() {
+        // Mainnet: the refusal does not wait for the protocol feature.
+        let (
+            mut engines,
+            _,
+            _,
+            mut mempool,
+            mempool_tx,
+            messages_request_tx,
+            _shard_decision_tx,
+            _block_decision_tx,
+            _,
+        ) = setup_for_network(None, false, 1, FarcasterNetwork::Mainnet).await;
+        test_helper::register_user(
+            FID_FOR_TEST,
+            default_signer(),
+            default_custody_address(),
+            engines.get_mut(&1).unwrap(),
+        )
+        .await;
+        tokio::spawn(async move {
+            mempool.run().await;
+        });
+
+        let mismatched = messages_factory::create_message_with_data(
+            FID_FOR_TEST,
+            proto::MessageType::CastAdd,
+            proto::message_data::Body::CastRemoveBody(proto::CastRemoveBody {
+                target_hash: vec![1; 20],
+            }),
+            None,
+            None,
+        );
+        for source in [MempoolSource::RPC, MempoolSource::Gossip] {
+            let error = add_message_with_timeout(
+                &mempool_tx,
+                MempoolMessage::UserMessage(mismatched.clone()),
+                source,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.code, "bad_request.validation_failure");
+            assert!(error.message.contains("invalid message type"));
+        }
+        pull_message(&messages_request_tx, 1, None).await;
+    }
+
     async fn add_message_with_timeout(
         mempool_tx: &mpsc::Sender<MempoolRequest>,
         message: MempoolMessage,

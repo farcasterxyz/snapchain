@@ -1,7 +1,7 @@
 mod tests {
     use crate::core::util::{calculate_message_hash, FarcasterTime};
     use crate::core::validations::error::ValidationError;
-    use crate::core::validations::message::validate_message;
+    use crate::core::validations::message::{validate_body_matches_type, validate_message};
     use crate::proto::{self, UserNameType};
     use crate::proto::{CastId, FarcasterNetwork};
     use crate::storage::util::blake3_20;
@@ -124,6 +124,123 @@ mod tests {
 
     fn valid_message() -> proto::Message {
         messages_factory::casts::create_cast_add(1234, "test", None, None)
+    }
+
+    #[test]
+    fn test_body_must_match_message_type() {
+        use proto::message_data::Body;
+        use proto::MessageType as T;
+
+        let pairs: Vec<(Body, Vec<T>)> = vec![
+            (Body::CastAddBody(Default::default()), vec![T::CastAdd]),
+            (
+                Body::CastRemoveBody(Default::default()),
+                vec![T::CastRemove],
+            ),
+            (
+                Body::ReactionBody(Default::default()),
+                vec![T::ReactionAdd, T::ReactionRemove],
+            ),
+            (
+                Body::LinkBody(Default::default()),
+                vec![T::LinkAdd, T::LinkRemove],
+            ),
+            (
+                Body::LinkCompactStateBody(Default::default()),
+                vec![T::LinkCompactState],
+            ),
+            (
+                Body::VerificationAddAddressBody(Default::default()),
+                vec![T::VerificationAddEthAddress],
+            ),
+            (
+                Body::VerificationRemoveBody(Default::default()),
+                vec![T::VerificationRemove],
+            ),
+            (Body::UserDataBody(Default::default()), vec![T::UserDataAdd]),
+            (
+                Body::UsernameProofBody(Default::default()),
+                vec![T::UsernameProof],
+            ),
+            (
+                Body::FrameActionBody(Default::default()),
+                vec![T::FrameAction],
+            ),
+            (
+                Body::LendStorageBody(Default::default()),
+                vec![T::LendStorage],
+            ),
+            (Body::KeyAddBody(Default::default()), vec![T::KeyAdd]),
+            (Body::KeyRemoveBody(Default::default()), vec![T::KeyRemove]),
+            (
+                Body::ChannelUpdateBody(Default::default()),
+                vec![T::ChannelUpdate],
+            ),
+            (
+                Body::ChannelMemberBody(Default::default()),
+                vec![T::ChannelMember],
+            ),
+            (
+                Body::ChannelPinBody(Default::default()),
+                vec![T::ChannelPin],
+            ),
+            (
+                Body::ChannelModerateBody(Default::default()),
+                vec![T::ChannelModerate],
+            ),
+        ];
+
+        // Past the last known type, so unassigned and retired numbers are covered too.
+        for message_type in 0..=(T::ChannelModerate as i32 + 1) {
+            let check = |body: Option<Body>| {
+                validate_body_matches_type(&proto::MessageData {
+                    r#type: message_type,
+                    body,
+                    ..Default::default()
+                })
+            };
+            assert_eq!(check(None), Err(ValidationError::InvalidMessageType));
+            for (body, types) in &pairs {
+                let expected = if types.iter().any(|t| *t as i32 == message_type) {
+                    Ok(())
+                } else {
+                    Err(ValidationError::InvalidMessageType)
+                };
+                assert_eq!(check(Some(body.clone())), expected, "type {message_type}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_body_type_match_is_enforced_from_v25() {
+        let mismatched = messages_factory::create_message_with_data(
+            1234,
+            proto::MessageType::CastAdd,
+            proto::message_data::Body::CastRemoveBody(proto::CastRemoveBody {
+                target_hash: vec![1; 20],
+            }),
+            None,
+            None,
+        );
+        // Blocks from before the activation must keep replaying
+        assert_eq!(
+            validate_with_version(&mismatched, EngineVersion::V24),
+            Ok(())
+        );
+        assert_eq!(
+            validate_with_version(&mismatched, EngineVersion::V25),
+            Err(ValidationError::InvalidMessageType)
+        );
+
+        // `data` that disagrees with the signed `data_bytes`
+        let mut msg = valid_message();
+        msg.data_bytes = Some(msg.data.as_ref().unwrap().encode_to_vec());
+        assert_eq!(validate_with_version(&msg, EngineVersion::V25), Ok(()));
+        msg.data = mismatched.data;
+        assert_eq!(
+            validate_with_version(&msg, EngineVersion::V25),
+            Err(ValidationError::InvalidMessageType)
+        );
     }
 
     #[test]
