@@ -9,7 +9,9 @@ mod tests {
     use crate::consensus::read_validator::Engine;
     use crate::core::types::{Address, SnapchainValidatorContext};
     use crate::network::gossip::GossipEvent;
-    use crate::proto::{self, Height, ShardChunk, StatusMessage};
+    use crate::proto::{
+        self, sync_response::SyncResponse, Commits, Height, ShardChunk, StatusMessage,
+    };
     use crate::storage::store::engine::ShardEngine;
     use crate::storage::store::test_helper::{
         self, commit_event, default_storage_event, new_engine_with_options, sign_chunk,
@@ -18,7 +20,7 @@ mod tests {
     use bytes::Bytes;
     use informalsystems_malachitebft_metrics::SharedRegistry;
     use informalsystems_malachitebft_network::{Channel, PeerIdExt};
-    use informalsystems_malachitebft_sync::PeerId;
+    use informalsystems_malachitebft_sync::{Behaviour, PeerId, RawMessage, Request};
     use libp2p::identity::ed25519::Keypair;
     use prost::Message;
     use tokio::sync::mpsc;
@@ -313,5 +315,148 @@ mod tests {
                 panic!("Expected sync request")
             }
         };
+    }
+
+    fn send_peer_status(actors: &MalachiteReadNodeActors, peer: PeerId, shard_index: u32) {
+        let height = |block_number| {
+            Some(Height {
+                shard_index,
+                block_number,
+            })
+        };
+        let status = StatusMessage {
+            peer_id: peer.to_libp2p().to_bytes(),
+            height: height(10),
+            min_height: height(1),
+        };
+        actors
+            .cast_network_event(MalachiteNetworkEvent::Message(
+                Channel::Sync,
+                peer,
+                Bytes::from(status.encode_to_vec()),
+            ))
+            .unwrap();
+    }
+
+    /// Answers the next value request with `response` and returns the height that was requested.
+    /// Panics if no request is sent within a second, which is less than the request timeout.
+    async fn answer_next_request(
+        gossip_rx: &mut mpsc::Receiver<GossipEvent<SnapchainValidatorContext>>,
+        actors: &MalachiteReadNodeActors,
+        behaviour: &mut Behaviour,
+        response: Option<SyncResponse>,
+    ) -> Height {
+        let (peer, request, reply_tx) = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let GossipEvent::SyncRequest(peer, request, reply_tx) =
+                    gossip_rx.recv().await.unwrap()
+                {
+                    return (peer, request, reply_tx);
+                }
+            }
+        })
+        .await
+        .expect("no sync request was sent");
+        let Request::ValueRequest(request) = request else {
+            panic!("Expected value request");
+        };
+
+        let request_id = behaviour.send_request(peer.to_libp2p(), Bytes::new());
+        reply_tx.send(request_id).unwrap();
+        if let Some(response) = response {
+            let body = proto::SyncResponse {
+                sync_response: Some(response),
+            };
+            actors
+                .cast_network_event(MalachiteNetworkEvent::Sync(RawMessage::Response {
+                    request_id,
+                    peer,
+                    body: Bytes::from(body.encode_to_vec()),
+                }))
+                .unwrap();
+        }
+        request.height
+    }
+
+    fn value_response(height: Height, full_value: Vec<u8>, commits: Commits) -> SyncResponse {
+        SyncResponse::Value(proto::SyncValueResponse {
+            height: Some(height),
+            full_value,
+            commits: Some(commits),
+        })
+    }
+
+    #[tokio::test]
+    async fn test_unusable_sync_response_is_requested_again() {
+        let (mut proposer_engine, read_node_engine, mut gossip_rx, _system_rx, actors, keypair) =
+            setup(0).await;
+        let chunk = commit_shard_chunk(&mut proposer_engine, &keypair).await;
+        let commits = chunk.commits.clone().unwrap();
+        let wanted = chunk.header.as_ref().unwrap().height.unwrap();
+        let other = Height {
+            block_number: wanted.block_number + 5,
+            ..wanted
+        };
+
+        let peer = PeerId::from_libp2p(&libp2p::PeerId::random());
+        let mut behaviour = Behaviour::default();
+        actors
+            .cast_network_event(MalachiteNetworkEvent::PeerConnected(peer))
+            .unwrap();
+
+        let unusable = [
+            // A different height than requested
+            value_response(other, vec![], commits.clone()),
+            // A different kind of response than requested
+            SyncResponse::VoteSet(proto::SyncVoteSetResponse {
+                height: Some(wanted),
+                ..Default::default()
+            }),
+            // The requested height, with a value that does not decode
+            value_response(wanted, vec![0xff], commits.clone()),
+            // The requested height, with a value that is not valid
+            value_response(wanted, vec![], commits.clone()),
+        ];
+        for response in unusable {
+            send_peer_status(&actors, peer, wanted.shard_index);
+            let requested =
+                answer_next_request(&mut gossip_rx, &actors, &mut behaviour, Some(response)).await;
+            assert_eq!(requested, wanted);
+        }
+
+        // The matching response is committed, and the next height is requested
+        send_peer_status(&actors, peer, wanted.shard_index);
+        let response = value_response(wanted, chunk.encode_to_vec(), commits);
+        let requested =
+            answer_next_request(&mut gossip_rx, &actors, &mut behaviour, Some(response)).await;
+        assert_eq!(requested, wanted);
+        let requested = answer_next_request(&mut gossip_rx, &actors, &mut behaviour, None).await;
+        assert_eq!(requested, wanted.increment());
+        assert_eq!(read_node_engine.get_confirmed_height(), wanted);
+    }
+
+    #[tokio::test]
+    async fn test_sync_response_after_its_timeout_is_still_used() {
+        let (mut proposer_engine, read_node_engine, _gossip_rx, _system_rx, actors, keypair) =
+            setup(0).await;
+        let chunk = commit_shard_chunk(&mut proposer_engine, &keypair).await;
+        let height = chunk.header.as_ref().unwrap().height.unwrap();
+        let commits = chunk.commits.clone().unwrap();
+
+        // The node has no open request with this id, as after a timeout
+        let peer = PeerId::from_libp2p(&libp2p::PeerId::random());
+        let request_id = Behaviour::default().send_request(peer.to_libp2p(), Bytes::new());
+        let body = proto::SyncResponse {
+            sync_response: Some(value_response(height, chunk.encode_to_vec(), commits)),
+        };
+        actors
+            .cast_network_event(MalachiteNetworkEvent::Sync(RawMessage::Response {
+                request_id,
+                peer,
+                body: Bytes::from(body.encode_to_vec()),
+            }))
+            .unwrap();
+        wait_for_block().await;
+        assert_eq!(read_node_engine.get_confirmed_height(), height);
     }
 }
