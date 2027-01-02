@@ -49,6 +49,8 @@ use tracing::{debug, error, info, warn};
 
 const DEFAULT_GOSSIP_HOST: &str = "127.0.0.1";
 const MAX_GOSSIP_MESSAGE_SIZE: usize = 1024 * 1024 * 10; // 10 mb
+/// Largest contact-info message accepted. A real one is a few hundred bytes.
+pub(crate) const MAX_CONTACT_INFO_BYTES: usize = 2 * 1024;
 
 pub(crate) const CONSENSUS_TOPIC: &str = "consensus";
 pub(crate) const MEMPOOL_TOPIC: &str = "mempool";
@@ -353,6 +355,26 @@ pub(crate) fn bootstrap_addrs_to_redial(
         .collect();
     addrs.sort();
     addrs
+}
+
+/// Decodes a contact-info message. Returns `None` if it is too large, malformed, or not published
+/// by the peer it describes. Gossipsub runs in strict mode, so `source` is the signature-checked
+/// author.
+pub(crate) fn contact_info_from_author(
+    message: &gossipsub::Message,
+) -> Option<(PeerId, ContactInfoBody)> {
+    if message.data.len() > MAX_CONTACT_INFO_BYTES {
+        return None;
+    }
+    let decoded = proto::GossipMessage::decode(message.data.as_slice()).ok()?;
+    let Some(gossip_message::GossipMessage::ContactInfoMessage(contact_info)) =
+        decoded.gossip_message
+    else {
+        return None;
+    };
+    let body = contact_info.body?;
+    let author = message.source?;
+    (body.peer_id == author.to_bytes()).then_some((author, body))
 }
 
 /// Whether a failed publish is routine and not worth a warning.
@@ -675,6 +697,11 @@ impl SnapchainGossip {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn contact_info_peers(&self) -> Vec<PeerId> {
+        self.peers.keys().copied().collect()
+    }
+
     pub fn publish_contact_info(&mut self) {
         let current_version = EngineVersion::current(self.fc_network).protocol_version();
         let contact_info = ContactInfo {
@@ -915,12 +942,13 @@ impl SnapchainGossip {
                             if is_direct && !self.swarm.is_connected(&peer_id) {
                                 self.peer_connected_at.remove(&peer_id);
                             }
-                            // Evict the peer's gossip-metric series and observed
-                            // address once fully disconnected, bounding cardinality
-                            // to connected peers.
+                            // Evict the peer's gossip-metric series, observed address
+                            // and contact info once fully disconnected, bounding
+                            // cardinality to connected peers.
                             if !self.swarm.is_connected(&peer_id) {
                                 self.metrics.remove_peer(&peer_id, &ALL_TOPICS);
                                 self.observed_addrs.remove(&peer_id);
+                                self.peers.remove(&peer_id);
                             }
                             info!(direct = is_direct, "Connection closed with peer: {:?} due to: {:?}", peer_id, cause);
                             if let Some(system_tx) = &self.system_tx {
@@ -1141,8 +1169,8 @@ impl SnapchainGossip {
     }
 
     /// Hands a received gossip message to the node and tells gossipsub whether to relay it.
-    /// Mempool messages are relayed only once the local mempool accepts them; everything else
-    /// is relayed straight away.
+    /// Mempool messages are relayed only once the local mempool accepts them, and contact info
+    /// only if its author describes itself; everything else is relayed straight away.
     async fn dispatch_gossip_message(
         &mut self,
         message_id: gossipsub::MessageId,
@@ -1154,6 +1182,17 @@ impl SnapchainGossip {
             self.report_validation(&message_id, &peer_id, gossipsub::MessageAcceptance::Accept);
             return;
         };
+        if message.topic.as_str() == CONTACT_INFO {
+            let acceptance = match contact_info_from_author(&message) {
+                Some((author, contact_info)) => {
+                    self.handle_contact_info(author, contact_info);
+                    gossipsub::MessageAcceptance::Accept
+                }
+                None => gossipsub::MessageAcceptance::Reject,
+            };
+            self.report_validation(&message_id, &peer_id, acceptance);
+            return;
+        }
         let system_message =
             self.map_gossip_bytes_to_system_message(peer_id, message.source, message.data);
         match route_gossip_message(is_mempool_topic, system_message) {
@@ -1216,29 +1255,24 @@ impl SnapchainGossip {
         }
     }
 
-    pub fn handle_contact_info(&mut self, contact_info: ContactInfo, peer_id: PeerId) {
+    /// `contact_peer_id` is the peer that `contact_info_body` describes, which is also its author.
+    pub(crate) fn handle_contact_info(
+        &mut self,
+        contact_peer_id: PeerId,
+        contact_info_body: ContactInfoBody,
+    ) {
         // TODO(aditi): We might want to persist peers and reconnect to them on restart
-        if contact_info.body.is_none() {
-            warn!("Received empty contact info from peer: {}", peer_id);
-            return;
-        }
-        let contact_info_body = contact_info.body.unwrap();
         info!(
-            peer_id = peer_id.to_string(),
+            peer_id = contact_peer_id.to_string(),
             ip = contact_info_body.gossip_address,
             "Received contact info from peer"
         );
 
-        let Ok(contact_peer_id) = PeerId::from_bytes(&contact_info_body.peer_id) else {
-            warn!(
-                peer_id = peer_id.to_string(),
-                "Received contact info with an invalid peer id"
-            );
-            return;
-        };
-
-        self.peers
-            .insert(contact_peer_id, contact_info_body.clone());
+        // Only connected peers' contact info is ever read, and it is evicted when they disconnect.
+        if self.swarm.is_connected(&contact_peer_id) {
+            self.peers
+                .insert(contact_peer_id, contact_info_body.clone());
+        }
 
         // Validators should just dial the bootstrap set since the validator set is fixed.
         if !self.read_node {
@@ -1288,8 +1322,9 @@ impl SnapchainGossip {
     ) -> Option<SystemMessage> {
         match proto::GossipMessage::decode(gossip_message.as_slice()) {
             Ok(gossip_message) => match gossip_message.gossip_message {
-                Some(gossip_message::GossipMessage::ContactInfoMessage(contact_info)) => {
-                    self.handle_contact_info(contact_info, peer_id);
+                Some(gossip_message::GossipMessage::ContactInfoMessage(_)) => {
+                    // Handled in `dispatch_gossip_message`, and only valid on its own topic.
+                    warn!("Dropping unexpected contact info from peer: {}", peer_id);
                     None
                 }
 
@@ -1851,13 +1886,14 @@ pub(crate) fn submit_gossiped_mempool_message(
     Ok(answer_rx)
 }
 
-/// gossipsub's id for `message`. Mempool and contact-info messages are content-addressed so the
-/// same message from different publishers is seen once. The topic is part of the id: a copy of
-/// a mempool message sent on another topic is rejected, and without the topic its id would put
-/// the genuine copy in gossipsub's duplicate cache before it is validated.
+/// gossipsub's id for `message`. Mempool messages are content-addressed so the same message from
+/// different publishers is seen once. The topic is part of the id: a copy of a mempool message
+/// sent on another topic is rejected, and without the topic its id would put the genuine copy in
+/// gossipsub's duplicate cache before it is validated. Contact info is valid only from its author,
+/// so its id includes the publisher: a rejected copy must not hide the genuine message.
 pub(crate) fn gossip_message_id(message: &gossipsub::Message) -> gossipsub::MessageId {
     match message.topic.as_str() {
-        MEMPOOL_TOPIC | CONTACT_INFO => {
+        MEMPOOL_TOPIC => {
             let mut s = DefaultHasher::new();
             message.topic.as_str().hash(&mut s);
             message.data.hash(&mut s);

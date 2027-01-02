@@ -5,8 +5,9 @@ use crate::core::types::{Height, SnapchainValidatorContext};
 use crate::core::util::shard_chunk_hash;
 use crate::mempool::mempool::{MempoolRequest, MempoolSource};
 use crate::network::gossip::{
-    gossip_message_id, mempool_verdict, route_gossip_message, submit_gossiped_mempool_message,
-    Config, GossipEvent, GossipRoute, SnapchainGossip, CONTACT_INFO, MEMPOOL_TOPIC,
+    contact_info_from_author, gossip_message_id, mempool_verdict, route_gossip_message,
+    submit_gossiped_mempool_message, Config, GossipEvent, GossipRoute, SnapchainGossip,
+    CONTACT_INFO, MAX_CONTACT_INFO_BYTES, MEMPOOL_TOPIC,
 };
 use crate::proto::{
     full_proposal, FarcasterNetwork, FullProposal, Message, MessageData, ShardChunk, ShardHeader,
@@ -1102,8 +1103,7 @@ async fn test_full_proposal_must_be_published_by_its_proposer() {
 #[serial]
 async fn test_malformed_gossip_messages_are_dropped() {
     use crate::proto::{
-        full_proposal::ProposedValue, gossip_message, ContactInfo, ContactInfoBody, FullProposal,
-        GossipMessage, Height,
+        full_proposal::ProposedValue, gossip_message, FullProposal, GossipMessage, Height,
     };
     use crate::utils::factory::shard_chunk_factory;
     use libp2p::PeerId;
@@ -1183,20 +1183,99 @@ async fn test_malformed_gossip_messages_are_dropped() {
         );
         assert!(forwarded.is_none(), "forwarded {proposal:?}");
     }
+}
 
-    let contact_info = gossip.map_gossip_bytes_to_system_message(
-        peer,
-        author,
-        encode(gossip_message::GossipMessage::ContactInfoMessage(
-            ContactInfo {
-                body: Some(ContactInfoBody {
-                    peer_id: vec![1, 2, 3],
-                    ..Default::default()
-                }),
-            },
-        )),
+#[test]
+fn test_contact_info_must_describe_its_author() {
+    use crate::proto::{gossip_message, ContactInfo, ContactInfoBody, GossipMessage};
+    use libp2p::PeerId;
+
+    let message = |source: Option<PeerId>, peer_id: Vec<u8>, address: &str| {
+        let contact_info = gossip_message::GossipMessage::ContactInfoMessage(ContactInfo {
+            body: Some(ContactInfoBody {
+                peer_id,
+                gossip_address: address.to_string(),
+                ..Default::default()
+            }),
+        });
+        libp2p::gossipsub::Message {
+            source,
+            data: GossipMessage {
+                gossip_message: Some(contact_info),
+            }
+            .encode_to_vec(),
+            sequence_number: None,
+            topic: libp2p::gossipsub::IdentTopic::new(CONTACT_INFO).hash(),
+        }
+    };
+    let author = PeerId::random();
+    let address = "/ip4/203.0.113.7/udp/3382/quic-v1";
+    let too_long = "a".repeat(MAX_CONTACT_INFO_BYTES);
+
+    let accepted = contact_info_from_author(&message(Some(author), author.to_bytes(), address));
+    assert!(accepted.is_some_and(|(peer, body)| peer == author && body.gossip_address == address));
+
+    let other = PeerId::random().to_bytes();
+    for rejected in [
+        message(Some(author), other, address),
+        message(Some(author), vec![1, 2, 3], address),
+        message(None, author.to_bytes(), address),
+        message(Some(author), author.to_bytes(), &too_long),
+    ] {
+        assert!(contact_info_from_author(&rejected).is_none());
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_contact_info_is_kept_only_for_connected_peers() {
+    use crate::proto::ContactInfoBody;
+
+    let node = |port: u32, bootstrap_port: u32| async move {
+        let addr = |port| format!("/ip4/{HOST_FOR_TEST}/udp/{port}/quic-v1");
+        let config = Config::new(addr(port), addr(bootstrap_port))
+            .with_contact_info_interval(Duration::from_millis(100));
+        let (system_tx, mut system_rx) = mpsc::channel::<SystemMessage>(100);
+        tokio::spawn(async move { while system_rx.recv().await.is_some() {} });
+        let keypair = Keypair::generate();
+        let peer_id = libp2p::identity::PublicKey::from(keypair.public()).to_peer_id();
+        let gossip = SnapchainGossip::create(
+            keypair,
+            &config,
+            Some(system_tx),
+            true,
+            FarcasterNetwork::Devnet,
+            statsd_client(),
+        )
+        .await
+        .unwrap();
+        (gossip, peer_id)
+    };
+    let port = BASE_PORT_FOR_TEST + 50;
+    let (mut gossip, _) = node(port, port).await;
+    let (mut other, other_id) = node(port + 1, port).await;
+
+    let stranger = libp2p::PeerId::random();
+    gossip.handle_contact_info(
+        stranger,
+        ContactInfoBody {
+            peer_id: stranger.to_bytes(),
+            ..Default::default()
+        },
     );
-    assert!(contact_info.is_none());
+    assert!(gossip.contact_info_peers().is_empty());
+
+    let other = tokio::spawn(async move { other.start().await });
+    for (stop_other, expected) in [(false, vec![other_id]), (true, vec![])] {
+        if stop_other {
+            other.abort();
+        }
+        let deadline = time::Instant::now() + Duration::from_secs(30);
+        while gossip.contact_info_peers() != expected {
+            assert!(time::Instant::now() < deadline, "expected {expected:?}");
+            let _ = time::timeout(Duration::from_millis(500), gossip.start()).await;
+        }
+    }
 }
 
 fn mempool_add(message: Message) -> SystemMessage {
@@ -1317,6 +1396,23 @@ fn test_message_ids_are_unique_per_topic() {
     assert_ne!(
         gossip_message_id(&message_on(MEMPOOL_TOPIC)),
         gossip_message_id(&message_on(CONTACT_INFO))
+    );
+}
+
+/// Contact info copied by another publisher is rejected, so it must not share an id with the
+/// author's own message.
+#[test]
+fn test_contact_info_ids_are_unique_per_publisher() {
+    let published_by = |source: libp2p::PeerId| libp2p::gossipsub::Message {
+        source: Some(source),
+        data: vec![1, 2, 3],
+        sequence_number: Some(1),
+        topic: libp2p::gossipsub::IdentTopic::new(CONTACT_INFO).hash(),
+    };
+
+    assert_ne!(
+        gossip_message_id(&published_by(libp2p::PeerId::random())),
+        gossip_message_id(&published_by(libp2p::PeerId::random()))
     );
 }
 
